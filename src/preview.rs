@@ -503,6 +503,7 @@ mod tests {
             go_files: BTreeMap::new(),
             go_module_paths: Vec::new(),
             current_versions: BTreeMap::new(),
+            package_releases: BTreeMap::new(),
         };
         let preview = BumpPreview {
             files: BTreeMap::from([
@@ -572,6 +573,7 @@ mod tests {
             go_files: BTreeMap::new(),
             go_module_paths: Vec::new(),
             current_versions: BTreeMap::new(),
+            package_releases: BTreeMap::new(),
         };
 
         let uncolored = render_bump_preview(&plan, &BumpPreview::default(), false);

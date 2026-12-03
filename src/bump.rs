@@ -10,6 +10,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::erlang::{app_src_version_range, is_app_src_name};
+use crate::requirement::{cargo_accepts, is_npm_local, npm_accepts};
 
 type AppResult<T> = Result<T, String>;
 
@@ -72,11 +73,29 @@ pub struct DependencyBumps {
     pub named: BTreeMap<PackageName, VersionBump>,
     /// Bumps by absolute, canonical package directory, for path dependencies.
     pub local: BTreeMap<PathBuf, VersionBump>,
+    /// Whether each package releases, by its absolute, canonical directory. A manifest only
+    /// raises a requirement that still accepts the new version of a bumped package when the
+    /// nearest of these packages that contains it releases. `None` raises every requirement.
+    pub package_releases: Option<BTreeMap<PathBuf, bool>>,
 }
 
 impl DependencyBumps {
     fn is_empty(&self) -> bool {
         self.named.is_empty() && self.local.is_empty()
+    }
+
+    /// Whether `manifest` raises its requirements that still accept the new versions of bumped
+    /// packages, which it does when its package releases.
+    fn raises(&self, manifest: &Path) -> bool {
+        let Some(package_releases) = &self.package_releases else {
+            return true;
+        };
+        let manifest = canonical(manifest);
+        package_releases
+            .iter()
+            .filter(|(root, _)| manifest.starts_with(root))
+            .max_by_key(|(root, _)| root.components().count())
+            .is_some_and(|(_, releases)| *releases)
     }
 
     /// The bumps of the packages named in `ecosystem`, by name.
@@ -112,41 +131,55 @@ impl ChangedDependency {
 /// The dependencies whose versions a dependency update changes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChangedDependencies {
-    /// Dependencies of the package that owns the file.
-    pub owner: BTreeSet<ChangedDependency>,
-    /// Other packages whose versions a lock file records, which the owner doesn't depend on
-    /// itself, such as the other members of a Cargo workspace in its shared `Cargo.lock`, or
-    /// the dependencies of a linked package in a `package-lock.json`.
-    pub locked: BTreeSet<ChangedDependency>,
+    /// Dependencies whose changes release the package that owns the file: requirements that no
+    /// longer accept the new version, and dependencies on a local directory without a version
+    /// requirement, whose version only the owner's lock file records.
+    pub releasing: BTreeSet<ChangedDependency>,
+    /// Dependencies whose versions change without releasing the owner: requirements that still
+    /// accept the new version, which rise because their package releases anyway, and the
+    /// versions a lock file records for requirements in a manifest or for other packages, such
+    /// as the other members of a Cargo workspace in its shared `Cargo.lock`.
+    pub others: BTreeSet<ChangedDependency>,
 }
 
 impl ChangedDependencies {
-    fn owner(owner: BTreeSet<ChangedDependency>) -> Self {
+    fn releasing(releasing: BTreeSet<ChangedDependency>) -> Self {
         Self {
-            owner,
-            locked: BTreeSet::new(),
+            releasing,
+            others: BTreeSet::new(),
         }
     }
 
-    /// Splits the packages named `names` in `ecosystem` into the dependencies of the owner,
-    /// those in `owner_names`, and the other locked packages.
+    /// The packages named `releasing` and `others` in `ecosystem`. A package in both releases
+    /// the owner.
+    fn named(
+        ecosystem: Ecosystem,
+        releasing: BTreeSet<String>,
+        mut others: BTreeSet<String>,
+    ) -> Self {
+        others.retain(|name| !releasing.contains(name));
+        Self {
+            releasing: named_dependencies(ecosystem, releasing),
+            others: named_dependencies(ecosystem, others),
+        }
+    }
+
+    /// Splits the packages named `names` in `ecosystem` into those in `releasing_names` and
+    /// the others.
     fn split(
         ecosystem: Ecosystem,
         names: BTreeSet<String>,
-        owner_names: &BTreeSet<String>,
+        releasing_names: &BTreeSet<String>,
     ) -> Self {
-        let (owner, locked): (BTreeSet<_>, BTreeSet<_>) = names
+        let (releasing, others): (BTreeSet<_>, BTreeSet<_>) = names
             .into_iter()
-            .partition(|name| owner_names.contains(name));
-        Self {
-            owner: named_dependencies(ecosystem, owner),
-            locked: named_dependencies(ecosystem, locked),
-        }
+            .partition(|name| releasing_names.contains(name));
+        Self::named(ecosystem, releasing, others)
     }
 
     /// Every dependency whose version changes.
     pub fn iter(&self) -> impl Iterator<Item = &ChangedDependency> {
-        self.owner.iter().chain(&self.locked)
+        self.releasing.iter().chain(&self.others)
     }
 }
 
@@ -170,6 +203,40 @@ fn named_dependencies(
         .into_iter()
         .map(|name| ChangedDependency::Named(PackageName::new(ecosystem, name)))
         .collect()
+}
+
+/// A requirement on a bumped package with `old_version` replaced by `new_version`.
+struct RequirementChange {
+    requirement: String,
+    /// Whether the old requirement doesn't accept the new version, so the owner releases.
+    releases: bool,
+}
+
+/// How `requirement` changes for `bump`, when it names the old version.
+///
+/// A requirement that no longer accepts the new version, by `accepts`, or that `accepts` can't
+/// read, always changes, and releases its owner. One that still accepts it only rises to the
+/// new version when `raise`, because its package releases anyway and may rely on what the new
+/// version adds.
+fn requirement_change(
+    requirement: &str,
+    bump: &VersionBump,
+    accepts: fn(&str, &str) -> Option<bool>,
+    raise: bool,
+) -> Option<RequirementChange> {
+    if bump.old_version == bump.new_version || !requirement.contains(&bump.old_version) {
+        return None;
+    }
+    let releases = accepts(requirement, &bump.new_version) != Some(true);
+    (releases || raise).then(|| RequirementChange {
+        requirement: requirement.replace(&bump.old_version, &bump.new_version),
+        releases,
+    })
+}
+
+/// The absolute, canonical form of `path`, or `path` itself when it doesn't exist.
+fn canonical(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 #[derive(Clone, Copy)]
@@ -358,14 +425,32 @@ fn evaluate_dependency_update(
         .map(|ecosystem| bumps.named_in(ecosystem))
         .unwrap_or_default();
     let transformed = match format {
-        DependencyFormat::PackageJson => transform_package_json_dependencies(&source, &bumped),
-        DependencyFormat::PackageLock => transform_package_lock_dependencies(&source, &bumped),
-        DependencyFormat::CargoToml => transform_cargo_toml_dependencies(&source, &bumped),
+        DependencyFormat::PackageJson => {
+            transform_package_json_dependencies(&source, &bumped, bumps.raises(file))
+        }
+        DependencyFormat::PackageLock => {
+            let directory = file.parent().unwrap_or(file);
+            // a local entry mirrors the `package.json` in its directory
+            let raise =
+                |key: &str| bumps.raises(&canonical(&directory.join(key)).join("package.json"));
+            transform_package_lock_dependencies(&source, &bumped, &raise)
+        }
+        DependencyFormat::CargoToml => {
+            transform_cargo_toml_dependencies(&source, &bumped, bumps.raises(file))
+        }
         DependencyFormat::CargoLock => {
             // the crate of the `Cargo.toml` next to the lock, which doesn't exist for a
             // virtual workspace
+            let manifest = file.with_file_name("Cargo.toml");
             let owner = package_name_for_file(file).map(|name| name.name);
-            transform_cargo_lock_dependencies(&source, &bumped, owner.as_deref())
+            let path_dependencies = fs::read_to_string(&manifest)
+                .map(|source| cargo_path_dependencies(&source))
+                .unwrap_or_default();
+            transform_cargo_lock_dependencies(
+                &source,
+                &bumped,
+                owner.as_deref().map(|owner| (owner, &path_dependencies)),
+            )
         }
         DependencyFormat::GleamManifest => {
             transform_gleam_manifest_dependencies(file, &source, &bumps.local)
@@ -405,6 +490,7 @@ fn typed_bumps<S: BuildHasher>(
             })
             .collect(),
         local: BTreeMap::new(),
+        package_releases: None,
     }
 }
 
@@ -447,7 +533,8 @@ fn write_dependency_update<S: BuildHasher>(
 /// `devDependencies`, `peerDependencies`, `optionalDependencies`,
 /// `bundledDependencies`, `bundleDependencies`, `overrides`, or
 /// `resolutions` entries whose version string contains `old_version`
-/// for a package name that was bumped in the first pass.
+/// for a package name that was bumped in the first pass, including ranges that
+/// still accept the new version.
 ///
 /// Preserves original formatting by operating on raw text with regexes
 /// rather than re-serializing JSON.
@@ -462,9 +549,12 @@ pub fn bump_package_json_dependencies<S: BuildHasher>(
     write_dependency_update(file, bumped, "package.json")
 }
 
+/// Updates the ranges on bumped packages in a `package.json`. A range that still accepts the
+/// new version only rises when `raise`.
 fn transform_package_json_dependencies(
     source: &str,
     bumped: &BTreeMap<String, VersionBump>,
+    raise: bool,
 ) -> Option<DependencyTransform> {
     // Parse to determine which dependency names actually appear in
     // dependency sections and whose version contains the old string.
@@ -484,15 +574,13 @@ fn transform_package_json_dependencies(
     }
 
     let mut content = source.to_string();
-    let mut changed_names = BTreeSet::new();
+    let mut releasing = BTreeSet::new();
+    let mut others = BTreeSet::new();
 
     for pkg_name in to_update {
         let Some(bump) = bumped.get(&pkg_name) else {
             continue;
         };
-        if bump.old_version == bump.new_version {
-            continue;
-        }
         let escaped = regex::escape(&pkg_name);
         // Captures: 1 = `"pkg" \s*:\s*"` (including opening quote of value), 2 = version content, 3 = closing quote
         let pattern = format!(r#"("{escaped}"\s*:\s*")([^"]*)(")"#);
@@ -500,33 +588,32 @@ fn transform_package_json_dependencies(
             continue;
         };
 
-        let new_content = re
+        content = re
             .replace_all(&content, |caps: &regex::Captures| {
                 let prefix = &caps[1];
-                let version = &caps[2];
                 let suffix = &caps[3];
-                if version.contains(&bump.old_version) {
-                    let new_ver = version.replace(&bump.old_version, &bump.new_version);
-                    format!("{prefix}{new_ver}{suffix}")
-                } else {
-                    caps[0].to_string()
+                match requirement_change(&caps[2], bump, npm_accepts, raise) {
+                    Some(change) => {
+                        if change.releases {
+                            releasing.insert(pkg_name.clone());
+                        } else {
+                            others.insert(pkg_name.clone());
+                        }
+                        format!("{prefix}{}{suffix}", change.requirement)
+                    }
+                    None => caps[0].to_string(),
                 }
             })
             .into_owned();
-
-        if new_content != content {
-            content = new_content;
-            changed_names.insert(pkg_name);
-        }
     }
 
-    if changed_names.is_empty() || content == source {
+    if content == source {
         return None;
     }
 
     Some(DependencyTransform {
         content,
-        dependencies: ChangedDependencies::owner(named_dependencies(Ecosystem::Npm, changed_names)),
+        dependencies: ChangedDependencies::named(Ecosystem::Npm, releasing, others),
     })
 }
 
@@ -583,9 +670,14 @@ const PACKAGE_LOCK_RANGE_SECTIONS: [&str; 4] = [
     "optionalDependencies",
 ];
 
+/// Updates the locked versions of bumped packages in a `package-lock.json`, and the ranges on
+/// them of its local package entries. A range that still accepts the new version only rises
+/// when `raise` returns `true` for the key of its entry, as the `package.json` that the entry
+/// mirrors does.
 fn transform_package_lock_dependencies(
     source: &str,
     bumped: &BTreeMap<String, VersionBump>,
+    raise: &dyn Fn(&str) -> bool,
 ) -> Option<DependencyTransform> {
     let value: Value = serde_json::from_str(source).ok()?;
     let Value::Object(root) = &value else {
@@ -626,6 +718,7 @@ fn transform_package_lock_dependencies(
             if package_lock_entry_name(key).is_some() {
                 continue;
             }
+            let raise = raise(key);
             for section in PACKAGE_LOCK_RANGE_SECTIONS {
                 let Some(Value::Object(dependencies)) = entry.get(section) else {
                     continue;
@@ -633,12 +726,11 @@ fn transform_package_lock_dependencies(
                 for (dep_name, range) in dependencies {
                     if let Some(bump) = bumped.get(dep_name)
                         && let Value::String(range) = range
-                        && range.contains(&bump.old_version)
-                        && bump.old_version != bump.new_version
+                        && let Some(change) = requirement_change(range, bump, npm_accepts, raise)
                     {
                         targets.insert(
                             json_path(&entry_path, &[section, dep_name]),
-                            range.replace(&bump.old_version, &bump.new_version),
+                            change.requirement,
                         );
                         changed_names.insert(dep_name.clone());
                     }
@@ -661,33 +753,33 @@ fn transform_package_lock_dependencies(
     if content == source {
         return None;
     }
-    let owner_names = package_lock_owner_dependencies(root);
+    // the `package.json` ranges release the owner, but a local directory has no range
+    let local_names = package_lock_local_dependencies(root);
     Some(DependencyTransform {
         content,
-        dependencies: ChangedDependencies::split(Ecosystem::Npm, changed_names, &owner_names),
+        dependencies: ChangedDependencies::split(Ecosystem::Npm, changed_names, &local_names),
     })
 }
 
-/// The names of the dependencies of the package that owns a `package-lock.json`.
+/// The names of the dependencies on a local directory, such as `file:..`, of the package that
+/// owns a `package-lock.json`, in the dependency maps of its root entry `packages[""]`.
 ///
-/// They're the dependency maps of the root entry `packages[""]` (lockfileVersion 2/3), or
-/// the top-level `dependencies` (lockfileVersion 1), which can't tell the direct dependencies
-/// from the hoisted transitive ones.
-fn package_lock_owner_dependencies(root: &serde_json::Map<String, Value>) -> BTreeSet<String> {
-    if let Some(Value::Object(packages)) = root.get("packages") {
-        let Some(Value::Object(entry)) = packages.get("") else {
-            return BTreeSet::new();
-        };
-        return PACKAGE_LOCK_RANGE_SECTIONS
-            .iter()
-            .filter_map(|section| entry.get(*section).and_then(Value::as_object))
-            .flat_map(|dependencies| dependencies.keys().cloned())
-            .collect();
-    }
-    root.get("dependencies")
+/// A lockfileVersion 1 lock doesn't record the version of a local directory.
+fn package_lock_local_dependencies(root: &serde_json::Map<String, Value>) -> BTreeSet<String> {
+    let Some(entry) = root
+        .get("packages")
+        .and_then(|packages| packages.get(""))
         .and_then(Value::as_object)
-        .map(|dependencies| dependencies.keys().cloned().collect())
-        .unwrap_or_default()
+    else {
+        return BTreeSet::new();
+    };
+    PACKAGE_LOCK_RANGE_SECTIONS
+        .iter()
+        .filter_map(|section| entry.get(*section).and_then(Value::as_object))
+        .flatten()
+        .filter(|(_, spec)| spec.as_str().is_some_and(is_npm_local))
+        .map(|(name, _)| name.clone())
+        .collect()
 }
 
 fn json_path(prefix: &[&str], suffix: &[&str]) -> Vec<String> {
@@ -903,80 +995,155 @@ pub fn bump_cargo_toml_dependencies<S: BuildHasher>(
     write_dependency_update(file, bumped, "Cargo.toml")
 }
 
+/// Updates the requirements on bumped crates in a `Cargo.toml`. A requirement that still
+/// accepts the new version only rises when `raise`.
 fn transform_cargo_toml_dependencies(
     source: &str,
     bumped: &BTreeMap<String, VersionBump>,
+    raise: bool,
 ) -> Option<DependencyTransform> {
     let mut doc: toml_edit::DocumentMut = match source.parse() {
         Ok(d) => d,
         Err(_) => return None,
     };
 
-    let mut changed_names = BTreeSet::new();
-    visit_cargo_toml_table(doc.as_table_mut(), bumped, &mut changed_names);
+    let mut changes = CargoTomlChanges {
+        bumped,
+        raise,
+        releasing: BTreeSet::new(),
+        others: BTreeSet::new(),
+    };
+    changes.visit(doc.as_table_mut());
 
-    if changed_names.is_empty() {
+    if changes.releasing.is_empty() && changes.others.is_empty() {
         return None;
     }
 
     Some(DependencyTransform {
         content: doc.to_string(),
-        dependencies: ChangedDependencies::owner(named_dependencies(
+        dependencies: ChangedDependencies::named(
             Ecosystem::Cargo,
-            changed_names,
-        )),
+            changes.releasing,
+            changes.others,
+        ),
     })
 }
 
-fn visit_cargo_toml_table(
-    table: &mut toml_edit::Table,
-    bumped: &BTreeMap<String, VersionBump>,
-    changed_names: &mut BTreeSet<String>,
-) {
-    for (key, item) in table.iter_mut() {
-        let key_str = key.to_string();
-        if key_str == "dependencies"
-            || key_str == "dev-dependencies"
-            || key_str == "build-dependencies"
-        {
-            if let Some(dep_table) = item.as_table_mut() {
+struct CargoTomlChanges<'a> {
+    bumped: &'a BTreeMap<String, VersionBump>,
+    raise: bool,
+    releasing: BTreeSet<String>,
+    others: BTreeSet<String>,
+}
+
+impl CargoTomlChanges<'_> {
+    fn visit(&mut self, table: &mut toml_edit::Table) {
+        for (key, item) in table.iter_mut() {
+            if matches!(
+                key.get(),
+                "dependencies" | "dev-dependencies" | "build-dependencies"
+            ) {
+                let Some(dep_table) = item.as_table_mut() else {
+                    continue;
+                };
                 for (dep_name, dep_item) in dep_table.iter_mut() {
-                    let dep_name_str = dep_name.to_string();
-                    if let Some(bump) = bumped.get(&dep_name_str) {
-                        // `dep = "0.0.1"`
-                        if let Some(ver) = dep_item.as_str()
-                            && ver.contains(&bump.old_version)
-                        {
-                            let new_ver = ver.replace(&bump.old_version, &bump.new_version);
-                            *dep_item = toml_edit::Item::Value(toml_edit::Value::String(
-                                toml_edit::Formatted::new(new_ver),
-                            ));
-                            changed_names.insert(dep_name_str.clone());
-                        } else if let Some(inline) = dep_item.as_inline_table_mut()
-                            && let Some(ver_item) = inline.get_mut("version")
-                            && let Some(ver) = ver_item.as_str()
-                            && ver.contains(&bump.old_version)
-                        {
-                            let new_ver = ver.replace(&bump.old_version, &bump.new_version);
-                            *ver_item =
-                                toml_edit::Value::String(toml_edit::Formatted::new(new_ver));
-                            changed_names.insert(dep_name_str.clone());
-                        } else if let Some(tbl) = dep_item.as_table_mut()
-                            && let Some(ver_item) = tbl.get_mut("version")
-                            && let Some(ver) = ver_item.as_str()
-                            && ver.contains(&bump.old_version)
-                        {
-                            let new_ver = ver.replace(&bump.old_version, &bump.new_version);
-                            *ver_item = toml_edit::Item::Value(toml_edit::Value::String(
-                                toml_edit::Formatted::new(new_ver),
-                            ));
-                            changed_names.insert(dep_name_str.clone());
-                        }
+                    // `dep = "0.0.1"`, `dep = { version = "0.0.1" }` or `[dependencies.dep]`
+                    let version = if dep_item.is_str() {
+                        dep_item.as_value_mut()
+                    } else {
+                        dep_item
+                            .as_table_like_mut()
+                            .and_then(|table| table.get_mut("version"))
+                            .and_then(toml_edit::Item::as_value_mut)
+                    };
+                    if let Some(version) = version {
+                        self.update(dep_name.get(), version);
                     }
                 }
+            } else if let Some(sub_table) = item.as_table_mut() {
+                self.visit(sub_table);
             }
-        } else if let Some(sub_table) = item.as_table_mut() {
-            visit_cargo_toml_table(sub_table, bumped, changed_names);
+        }
+    }
+
+    fn update(&mut self, name: &str, version: &mut toml_edit::Value) {
+        let Some(bump) = self.bumped.get(name) else {
+            return;
+        };
+        let Some(change) = version.as_str().and_then(|requirement| {
+            requirement_change(requirement, bump, cargo_accepts, self.raise)
+        }) else {
+            return;
+        };
+        let decor = version.decor().clone();
+        *version = toml_edit::Value::from(change.requirement);
+        *version.decor_mut() = decor;
+        if change.releases {
+            self.releasing.insert(name.to_string());
+        } else {
+            self.others.insert(name.to_string());
+        }
+    }
+}
+
+/// The crates that a `Cargo.toml` only depends on by `path`, without a version requirement, in
+/// any of its dependency tables.
+fn cargo_path_dependencies(source: &str) -> BTreeSet<String> {
+    let Ok(doc) = source.parse::<toml_edit::DocumentMut>() else {
+        return BTreeSet::new();
+    };
+    let workspace = doc
+        .get("workspace")
+        .and_then(|workspace| workspace.get("dependencies"));
+    let mut path_only = BTreeSet::new();
+    let mut versioned = BTreeSet::new();
+    visit_cargo_path_dependencies(doc.as_table(), workspace, &mut path_only, &mut versioned);
+    path_only.retain(|name| !versioned.contains(name));
+    path_only
+}
+
+fn visit_cargo_path_dependencies(
+    table: &toml_edit::Table,
+    workspace: Option<&toml_edit::Item>,
+    path_only: &mut BTreeSet<String>,
+    versioned: &mut BTreeSet<String>,
+) {
+    for (key, item) in table {
+        if !matches!(
+            key,
+            "dependencies" | "dev-dependencies" | "build-dependencies"
+        ) {
+            if let Some(sub_table) = item.as_table() {
+                visit_cargo_path_dependencies(sub_table, workspace, path_only, versioned);
+            }
+            continue;
+        }
+        let Some(dependencies) = item.as_table_like() else {
+            continue;
+        };
+        for (name, dependency) in dependencies.iter() {
+            // `dep.workspace = true` inherits the dependency from `[workspace.dependencies]`
+            let dependency = if dependency
+                .get("workspace")
+                .and_then(toml_edit::Item::as_bool)
+                == Some(true)
+            {
+                workspace
+                    .and_then(|workspace| workspace.get(name))
+                    .unwrap_or(dependency)
+            } else {
+                dependency
+            };
+            let name = dependency
+                .get("package")
+                .and_then(toml_edit::Item::as_str)
+                .unwrap_or(name)
+                .to_string();
+            if dependency.is_str() || dependency.get("version").is_some() {
+                versioned.insert(name);
+            } else if dependency.get("path").is_some() {
+                path_only.insert(name);
+            }
         }
     }
 }
@@ -995,17 +1162,26 @@ pub fn bump_cargo_lock_dependencies<S: BuildHasher>(
 }
 
 /// Updates the versions of the bumped crates in a `Cargo.lock`, both in their own
-/// `[[package]]` entries and in the `dependencies` of other entries. Only the crates in the
-/// `dependencies` of the entry of the `owner` crate are dependencies of the lock's owner: a
-/// workspace shares one lock, which has an entry for every member and its dependencies.
+/// `[[package]]` entries and in the `dependencies` of other entries.
+///
+/// `owner` names the lock's own crate with the crates it only depends on by path, which
+/// release it, since no version requirement in its `Cargo.toml` can accept the new version.
+/// Only the crates in the `dependencies` of the entry of the `owner` crate are its
+/// dependencies: a workspace shares one lock, which has an entry for every member and its
+/// dependencies.
 fn transform_cargo_lock_dependencies(
     source: &str,
     bumped: &BTreeMap<String, VersionBump>,
-    owner: Option<&str>,
+    owner: Option<(&str, &BTreeSet<String>)>,
 ) -> Option<DependencyTransform> {
     let mut segments = lock_segments(source);
-    let owner_names = owner
-        .map(|owner| cargo_lock_dependencies_of(&segments, owner))
+    let releasing_names = owner
+        .map(|(owner, path_dependencies)| {
+            cargo_lock_dependencies_of(&segments, owner)
+                .intersection(path_dependencies)
+                .cloned()
+                .collect()
+        })
         .unwrap_or_default();
 
     let mut changed_names = BTreeSet::new();
@@ -1083,7 +1259,7 @@ fn transform_cargo_lock_dependencies(
 
     Some(DependencyTransform {
         content,
-        dependencies: ChangedDependencies::split(Ecosystem::Cargo, changed_names, &owner_names),
+        dependencies: ChangedDependencies::split(Ecosystem::Cargo, changed_names, &releasing_names),
     })
 }
 
@@ -1182,7 +1358,7 @@ fn transform_gleam_manifest_dependencies(
     }
     Some(DependencyTransform {
         content: doc.to_string(),
-        dependencies: ChangedDependencies::owner(dependencies),
+        dependencies: ChangedDependencies::releasing(dependencies),
     })
 }
 
@@ -2415,7 +2591,7 @@ mod tests {
 }"#;
 
         let transformed =
-            transform_package_lock_dependencies(source, &bumped).expect("transformed");
+            transform_package_lock_dependencies(source, &bumped, &|_| true).expect("transformed");
 
         let v: Value = serde_json::from_str(&transformed.content).expect("parse");
         assert_eq!(v["packages"][".."]["version"], "1.12.0");
@@ -2430,14 +2606,14 @@ mod tests {
         assert_eq!(
             transformed.dependencies,
             ChangedDependencies {
-                owner: named(Ecosystem::Npm, &["@trevrpc/trevrpc-js"]),
-                locked: named(Ecosystem::Npm, &["@trevrpc/qmux"]),
+                releasing: named(Ecosystem::Npm, &["@trevrpc/trevrpc-js"]),
+                others: named(Ecosystem::Npm, &["@trevrpc/qmux"]),
             }
         );
     }
 
     #[test]
-    fn package_lock_v1_top_level_dependencies_are_the_owners() {
+    fn package_lock_v1_locked_versions_do_not_release_the_owner() {
         let bumped = version_bumps(&[("pkg-a", "1.0.0", "1.1.0"), ("pkg-b", "2.0.0", "2.1.0")]);
         let source = r#"{
   "lockfileVersion": 1,
@@ -2452,19 +2628,19 @@ mod tests {
 }"#;
 
         let transformed =
-            transform_package_lock_dependencies(source, &bumped).expect("transformed");
+            transform_package_lock_dependencies(source, &bumped, &|_| true).expect("transformed");
 
         assert_eq!(
             transformed.dependencies,
             ChangedDependencies {
-                owner: named(Ecosystem::Npm, &["pkg-a"]),
-                locked: named(Ecosystem::Npm, &["pkg-b"]),
+                releasing: BTreeSet::new(),
+                others: named(Ecosystem::Npm, &["pkg-a", "pkg-b"]),
             }
         );
     }
 
     #[test]
-    fn cargo_lock_workspace_members_are_not_dependencies_of_the_owner() {
+    fn cargo_lock_path_dependencies_of_the_owner_release_it() {
         let source = concat!(
             "version = 4\n",
             "\n",
@@ -2496,8 +2672,11 @@ mod tests {
         );
         let bumped = version_bumps(&[("m", "1.0.0", "1.1.0"), ("dep", "1.0.0", "1.0.1")]);
 
+        // `m` is a workspace member, which `root` doesn't depend on
+        let path_dependencies = BTreeSet::from(["dep".to_string(), "m".to_string()]);
         let transformed =
-            transform_cargo_lock_dependencies(source, &bumped, Some("root")).expect("transformed");
+            transform_cargo_lock_dependencies(source, &bumped, Some(("root", &path_dependencies)))
+                .expect("transformed");
 
         assert!(
             transformed
@@ -2516,8 +2695,20 @@ mod tests {
         assert_eq!(
             transformed.dependencies,
             ChangedDependencies {
-                owner: named(Ecosystem::Cargo, &["dep"]),
-                locked: named(Ecosystem::Cargo, &["m"]),
+                releasing: named(Ecosystem::Cargo, &["dep"]),
+                others: named(Ecosystem::Cargo, &["m"]),
+            }
+        );
+
+        // a version requirement in the `Cargo.toml` decides instead of the lock
+        let transformed =
+            transform_cargo_lock_dependencies(source, &bumped, Some(("root", &BTreeSet::new())))
+                .expect("transformed");
+        assert_eq!(
+            transformed.dependencies,
+            ChangedDependencies {
+                releasing: BTreeSet::new(),
+                others: named(Ecosystem::Cargo, &["dep", "m"]),
             }
         );
 
@@ -2527,8 +2718,8 @@ mod tests {
         assert_eq!(
             transformed.dependencies,
             ChangedDependencies {
-                owner: BTreeSet::new(),
-                locked: named(Ecosystem::Cargo, &["dep", "m"]),
+                releasing: BTreeSet::new(),
+                others: named(Ecosystem::Cargo, &["dep", "m"]),
             }
         );
     }
@@ -2562,7 +2753,7 @@ mod tests {
 }"#;
 
         let transformed =
-            transform_package_lock_dependencies(source, &bumped).expect("transformed");
+            transform_package_lock_dependencies(source, &bumped, &|_| true).expect("transformed");
 
         let v: Value = serde_json::from_str(&transformed.content).expect("parse");
         assert_eq!(v["packages"][""]["dependencies"]["pkg-a"], "^0.14.0");
@@ -2583,11 +2774,137 @@ mod tests {
             v["packages"]["packages/consumer/node_modules/dep"]["dependencies"]["pkg-a"],
             "^0.13.0"
         );
+        // the `package.json` ranges release their packages
         assert_eq!(
             transformed.dependencies,
-            ChangedDependencies::owner(BTreeSet::from([ChangedDependency::Named(
-                PackageName::new(Ecosystem::Npm, "pkg-a")
-            )]))
+            ChangedDependencies {
+                releasing: BTreeSet::new(),
+                others: named(Ecosystem::Npm, &["pkg-a"]),
+            }
+        );
+    }
+
+    #[test]
+    fn requirements_that_accept_the_new_version_only_rise_when_raised() {
+        let bumped = version_bumps(&[("library", "1.14.0", "1.14.1")]);
+        let package_json = r#"{
+  "dependencies": { "library": "^1.14.0" },
+  "devDependencies": { "library": "1.14.0" },
+  "peerDependencies": { "library": "~1.14.0" }
+}"#;
+
+        let transformed =
+            transform_package_json_dependencies(package_json, &bumped, false).expect("changed");
+        let v: Value = serde_json::from_str(&transformed.content).expect("parse");
+        assert_eq!(v["dependencies"]["library"], "^1.14.0");
+        assert_eq!(v["devDependencies"]["library"], "1.14.1");
+        assert_eq!(v["peerDependencies"]["library"], "~1.14.0");
+        assert_eq!(
+            transformed.dependencies,
+            ChangedDependencies::releasing(named(Ecosystem::Npm, &["library"]))
+        );
+
+        let transformed =
+            transform_package_json_dependencies(package_json, &bumped, true).expect("changed");
+        let v: Value = serde_json::from_str(&transformed.content).expect("parse");
+        assert_eq!(v["dependencies"]["library"], "^1.14.1");
+        assert_eq!(v["peerDependencies"]["library"], "~1.14.1");
+
+        let in_range = r#"{ "dependencies": { "library": "^1.14.0" } }"#;
+        assert!(transform_package_json_dependencies(in_range, &bumped, false).is_none());
+        assert_eq!(
+            transform_package_json_dependencies(in_range, &bumped, true)
+                .expect("changed")
+                .dependencies,
+            ChangedDependencies::named(
+                Ecosystem::Npm,
+                BTreeSet::new(),
+                BTreeSet::from(["library".to_string()])
+            )
+        );
+
+        let cargo_toml = concat!(
+            "[dependencies]\n",
+            "library = { version = \"1.14.0\", path = \"../library\" } # caret\n",
+            "\n",
+            "[dev-dependencies]\n",
+            "library = \"=1.14.0\"\n",
+        );
+        let transformed =
+            transform_cargo_toml_dependencies(cargo_toml, &bumped, false).expect("changed");
+        assert_eq!(
+            transformed.content,
+            cargo_toml.replace("\"=1.14.0\"", "\"=1.14.1\"")
+        );
+        assert_eq!(
+            transformed.dependencies,
+            ChangedDependencies::releasing(named(Ecosystem::Cargo, &["library"]))
+        );
+        let transformed =
+            transform_cargo_toml_dependencies(cargo_toml, &bumped, true).expect("changed");
+        assert_eq!(transformed.content, cargo_toml.replace("1.14.0", "1.14.1"));
+    }
+
+    #[test]
+    fn package_lock_entries_raise_ranges_as_their_package_json() {
+        let bumped = version_bumps(&[("library", "1.14.0", "1.14.1")]);
+        let source = r#"{
+  "packages": {
+    "": { "dependencies": { "library": "^1.14.0" } },
+    "packages/app": { "dependencies": { "library": "^1.14.0" } },
+    "node_modules/library": { "version": "1.14.0" }
+  }
+}"#;
+
+        let transformed =
+            transform_package_lock_dependencies(source, &bumped, &|key| key == "packages/app")
+                .expect("changed");
+
+        let v: Value = serde_json::from_str(&transformed.content).expect("parse");
+        assert_eq!(v["packages"][""]["dependencies"]["library"], "^1.14.0");
+        assert_eq!(
+            v["packages"]["packages/app"]["dependencies"]["library"],
+            "^1.14.1"
+        );
+        assert_eq!(v["packages"]["node_modules/library"]["version"], "1.14.1");
+        assert_eq!(
+            transformed.dependencies,
+            ChangedDependencies {
+                releasing: BTreeSet::new(),
+                others: named(Ecosystem::Npm, &["library"]),
+            }
+        );
+    }
+
+    #[test]
+    fn cargo_path_dependencies_have_no_version_requirement() {
+        let source = concat!(
+            "[package]\n",
+            "name = \"app\"\n",
+            "\n",
+            "[workspace.dependencies]\n",
+            "inherited = { path = \"inherited\" }\n",
+            "\n",
+            "[dependencies]\n",
+            "local = { path = \"local\" }\n",
+            "renamed = { path = \"renamed\", package = \"real\" }\n",
+            "versioned = { path = \"versioned\", version = \"1.0.0\" }\n",
+            "registry = \"1.0.0\"\n",
+            "inherited.workspace = true\n",
+            "both = { path = \"both\" }\n",
+            "\n",
+            "[target.'cfg(unix)'.dev-dependencies.unix]\n",
+            "path = \"unix\"\n",
+            "\n",
+            "[build-dependencies]\n",
+            "both = { path = \"both\", version = \"1.0.0\" }\n",
+        );
+
+        assert_eq!(
+            cargo_path_dependencies(source),
+            BTreeSet::from(
+                ["inherited", "local", "real", "unix"].map(std::string::ToString::to_string)
+            )
         );
     }
 
@@ -2690,8 +3007,9 @@ mod tests {
                 ),
             ]),
             local: BTreeMap::new(),
+            package_releases: None,
         };
-        let expected_names = ChangedDependencies::owner(BTreeSet::from([
+        let expected_names = ChangedDependencies::releasing(BTreeSet::from([
             ChangedDependency::Named(PackageName::new(Ecosystem::Npm, "pkg-a")),
             ChangedDependency::Named(PackageName::new(Ecosystem::Npm, "pkg-b")),
         ]));
@@ -2766,6 +3084,7 @@ mod tests {
                     new_version: "0.14.0".to_string(),
                 },
             )]),
+            package_releases: None,
         };
         assert_eq!(
             preview_dependency_update(&manifest, &bumps).expect("preview manifest.toml"),
@@ -2825,8 +3144,9 @@ mod tests {
                     new_version: "1.12.0".to_string(),
                 },
             )]),
+            package_releases: None,
         };
-        let expected = DependencyUpdate::Changed(ChangedDependencies::owner(BTreeSet::from([
+        let expected = DependencyUpdate::Changed(ChangedDependencies::releasing(BTreeSet::from([
             ChangedDependency::Local {
                 name: "library".to_string(),
                 root: library_root,

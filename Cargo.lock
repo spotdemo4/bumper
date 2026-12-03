@@ -75,6 +75,7 @@ dependencies = [
  "git2",
  "inquire",
  "regex",
+ "semver",
  "serde",
  "serde_json",
  "toml_edit",
