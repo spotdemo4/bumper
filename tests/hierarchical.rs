@@ -1118,7 +1118,7 @@ fn shared_name_fixture(name: &str, changes: &[(&str, &str)]) -> (TempDir, String
     .expect("write shared crate manifest");
     fs::write(
         local.path().join("c-rust/Cargo.toml"),
-        "[package]\nname = \"consumer\"\nversion = \"3.0.0\"\n\n[dependencies]\nshared = { version = \"1.0.0\", path = \"../b-rust\" }\n",
+        "[package]\nname = \"consumer\"\nversion = \"3.0.0\"\n\n[dependencies]\nshared = { version = \"=1.0.0\", path = \"../b-rust\" }\n",
     )
     .expect("write consumer crate manifest");
     let baseline = commit_all(&repo, "chore: initialize workspace");
@@ -1157,7 +1157,7 @@ fn cargo_dependencies_do_not_resolve_to_python_packages_of_the_same_name() {
     assert!(
         fs::read_to_string(local.path().join("c-rust/Cargo.toml"))
             .expect("read consumer manifest")
-            .contains("shared = { version = \"1.0.0\", path = \"../b-rust\" }"),
+            .contains("shared = { version = \"=1.0.0\", path = \"../b-rust\" }"),
         "the Python release doesn't change the Cargo dependency"
     );
 
@@ -1180,7 +1180,7 @@ fn cargo_dependencies_do_not_resolve_to_python_packages_of_the_same_name() {
     assert!(
         fs::read_to_string(local.path().join("c-rust/Cargo.toml"))
             .expect("read consumer manifest")
-            .contains("shared = { version = \"1.0.1\", path = \"../b-rust\" }"),
+            .contains("shared = { version = \"=1.0.1\", path = \"../b-rust\" }"),
         "the Cargo dependency takes the crate's version"
     );
 }
@@ -1235,8 +1235,14 @@ fn workspace_members_in_a_shared_cargo_lock_are_not_dependencies_of_the_root_cra
         "the lock still takes the member's version: {stdout}"
     );
     assert!(
-        stdout.contains("propagated from dependency root (root via m/Cargo.toml)"),
-        "{stdout}"
+        !stdout.contains("propagated from dependency root"),
+        "m's requirement already accepts root 1.0.1: {stdout}"
+    );
+    assert!(
+        fs::read_to_string(local.path().join("m/Cargo.toml"))
+            .expect("read m manifest")
+            .contains("root = { version = \"1.0.1\", path = \"..\" }"),
+        "m releases anyway, so its requirement rises"
     );
     let lock = fs::read_to_string(local.path().join("Cargo.lock")).expect("read Cargo.lock");
     assert!(lock.contains("name = \"m\"\nversion = \"1.1.0\""), "{lock}");
@@ -1329,6 +1335,202 @@ fn gleam_manifest_path_dependencies_release_the_dependent_package() {
             .all(|entry| entry.status().is_empty()),
         "the bump commit includes every change"
     );
+}
+
+#[test]
+fn npm_dependents_only_release_when_their_range_rejects_the_new_version() {
+    let library = |range: &str| format!(",\n  \"dependencies\": {{\"library\": \"{range}\"}}");
+    let manifest = |name: &str, version: &str, dependencies: &str| {
+        format!("{{\n  \"name\": \"{name}\",\n  \"version\": \"{version}\"{dependencies}\n}}\n")
+    };
+    let caret_manifest = manifest(
+        "caret",
+        "1.13.1",
+        ",\n  \"peerDependencies\": {\"library\": \"^1.14.0\"}",
+    );
+    let caret_lock = concat!(
+        "{\n",
+        "  \"name\": \"caret\",\n",
+        "  \"lockfileVersion\": 3,\n",
+        "  \"packages\": {\n",
+        "    \"\": {\n",
+        "      \"name\": \"caret\",\n",
+        "      \"version\": \"1.13.1\",\n",
+        "      \"peerDependencies\": {\"library\": \"^1.14.0\"}\n",
+        "    },\n",
+        "    \"node_modules/library\": {\n",
+        "      \"version\": \"1.14.0\"\n",
+        "    }\n",
+        "  }\n",
+        "}\n",
+    );
+    let (local, _remote, repo) = files_fixture(
+        "npm-ranges",
+        &[
+            ("package.json", &manifest("root", "1.0.0", "")),
+            (
+                "bumper.toml",
+                "[groups.pair]\npackages = [\"exact\", \"grouped\"]\n",
+            ),
+            ("library/package.json", &manifest("library", "1.14.0", "")),
+            ("caret/package.json", &caret_manifest),
+            ("caret/package-lock.json", caret_lock),
+            (
+                "exact/package.json",
+                &manifest("exact", "1.0.0", &library("1.14.0")),
+            ),
+            (
+                "grouped/package.json",
+                &manifest("grouped", "1.0.0", &library("^1.14.0")),
+            ),
+            (
+                "busy/package.json",
+                &manifest("busy", "2.0.0", &library("^1.14.0")),
+            ),
+        ],
+    );
+    let baseline = commit_all(&repo, "chore: initialize workspace");
+    for name in [
+        "v1.0.0",
+        "library/v1.14.0",
+        "caret/v1.13.1",
+        "exact/v1.0.0",
+        "grouped/v1.0.0",
+        "busy/v2.0.0",
+    ] {
+        tag(&repo, name, baseline);
+    }
+    fs::write(local.path().join("library/index.js"), "library\n").expect("write library");
+    commit_all(&repo, "fix(library): repair");
+    fs::write(local.path().join("busy/index.js"), "busy\n").expect("write busy");
+    commit_all(&repo, "fix(busy): repair");
+
+    let output = run_bumper(&local);
+
+    assert!(
+        output.status.success(),
+        "bumper failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let read = |path: &str| fs::read_to_string(local.path().join(path)).expect("read file");
+
+    // `^1.14.0` already accepts 1.14.1, so caret doesn't release and keeps its range, but its
+    // lock takes the version it now resolves
+    assert!(stdout.contains("caret: (skipped)"), "{stdout}");
+    assert_eq!(read("caret/package.json"), caret_manifest);
+    assert_eq!(
+        read("caret/package-lock.json"),
+        caret_lock.replace("\"version\": \"1.14.0\"", "\"version\": \"1.14.1\"")
+    );
+    assert!(repo.revparse_single("refs/tags/caret/v1.13.2").is_err());
+
+    // an exact version doesn't accept 1.14.1
+    assert!(
+        stdout.contains("propagated from dependency library (library via exact/package.json)"),
+        "{stdout}"
+    );
+    assert!(read("exact/package.json").contains("\"library\": \"1.14.1\""));
+
+    // grouped and busy release anyway, so their ranges rise without explaining their releases
+    assert!(
+        stdout.contains("grouped (1.0.0 -> 1.0.1, patch)"),
+        "{stdout}"
+    );
+    assert!(read("grouped/package.json").contains("\"library\": \"^1.14.1\""));
+    assert!(stdout.contains("busy (2.0.0 -> 2.0.1, patch)"), "{stdout}");
+    assert!(read("busy/package.json").contains("\"library\": \"^1.14.1\""));
+    for dependent in ["grouped", "busy"] {
+        assert!(
+            !stdout.contains(&format!("library via {dependent}/package.json")),
+            "{stdout}"
+        );
+    }
+
+    for name in [
+        "v1.0.1",
+        "library/v1.14.1",
+        "exact/v1.0.1",
+        "grouped/v1.0.1",
+        "busy/v2.0.1",
+    ] {
+        repo.revparse_single(&format!("refs/tags/{name}"))
+            .unwrap_or_else(|_| panic!("find {name}"));
+    }
+    assert!(repo.statuses(None).expect("read status").is_empty());
+}
+
+#[test]
+fn cargo_dependents_only_release_when_their_requirement_rejects_the_new_version() {
+    let lock = |name: &str| {
+        format!(
+            "version = 4\n\n[[package]]\nname = \"{name}\"\nversion = \"2.0.0\"\ndependencies = [\n \"library\",\n]\n\n[[package]]\nname = \"library\"\nversion = \"1.14.0\"\n"
+        )
+    };
+    let caret_manifest = "[package]\nname = \"caret\"\nversion = \"2.0.0\"\n\n[dependencies]\nlibrary = { version = \"1.14.0\", path = \"../library\" }\n";
+    let (local, _remote, repo) = files_fixture(
+        "cargo-requirements",
+        &[
+            (
+                "package.json",
+                "{\n  \"name\": \"root\",\n  \"version\": \"1.0.0\"\n}\n",
+            ),
+            (
+                "library/Cargo.toml",
+                "[package]\nname = \"library\"\nversion = \"1.14.0\"\n",
+            ),
+            ("caret/Cargo.toml", caret_manifest),
+            ("caret/Cargo.lock", &lock("caret")),
+            (
+                "app/Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"2.0.0\"\n\n[dependencies]\nlibrary = { path = \"../library\" }\n",
+            ),
+            ("app/Cargo.lock", &lock("app")),
+        ],
+    );
+    let baseline = commit_all(&repo, "chore: initialize workspace");
+    for name in ["v1.0.0", "library/v1.14.0", "caret/v2.0.0", "app/v2.0.0"] {
+        tag(&repo, name, baseline);
+    }
+    fs::write(local.path().join("library/lib.rs"), "pub fn f() {}\n").expect("write library");
+    commit_all(&repo, "fix(library): repair");
+
+    let output = run_bumper(&local);
+
+    assert!(
+        output.status.success(),
+        "bumper failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let read = |path: &str| fs::read_to_string(local.path().join(path)).expect("read file");
+    let updated = |name: &str| {
+        lock(name).replace(
+            "name = \"library\"\nversion = \"1.14.0\"",
+            "name = \"library\"\nversion = \"1.14.1\"",
+        )
+    };
+
+    // `1.14.0` is `^1.14.0` in Cargo, so caret keeps it, and only its lock changes
+    assert!(stdout.contains("caret: (skipped)"), "{stdout}");
+    assert_eq!(read("caret/Cargo.toml"), caret_manifest);
+    assert_eq!(read("caret/Cargo.lock"), updated("caret"));
+    assert!(repo.revparse_single("refs/tags/caret/v2.0.1").is_err());
+
+    // app builds against the library's directory, with no requirement that accepts it
+    assert!(
+        stdout.contains("propagated from dependency library (library via app/Cargo.lock)"),
+        "{stdout}"
+    );
+    assert_eq!(
+        read("app/Cargo.lock"),
+        updated("app").replace("version = \"2.0.0\"", "version = \"2.0.1\"")
+    );
+    repo.revparse_single("refs/tags/app/v2.0.1")
+        .expect("find app tag");
+    assert!(repo.statuses(None).expect("read status").is_empty());
 }
 
 #[test]
@@ -2049,7 +2251,7 @@ fn go_major_release_moves_the_module_path_and_its_local_dependents() {
 }
 
 #[test]
-fn go_release_updates_the_requires_of_its_local_dependents() {
+fn go_release_only_updates_the_requires_of_local_dependents_that_release() {
     let lib_import = "package main\n\nimport \"example.com/lib\"\n\nfunc main() { _ = lib.Name }\n";
     let (local, _remote, repo) = files_fixture(
         "go-minor-release",
@@ -2089,6 +2291,8 @@ fn go_release_updates_the_requires_of_its_local_dependents() {
     )
     .expect("update library");
     commit_all(&repo, "feat: add the library version");
+    fs::write(local.path().join("otel/README.md"), "otel\n").expect("update otel");
+    commit_all(&repo, "fix: add the otel readme");
 
     let output = run_bumper(&local);
 
@@ -2102,20 +2306,22 @@ fn go_release_updates_the_requires_of_its_local_dependents() {
     assert!(stdout.contains(". (1.3.2 -> 1.4.0, minor)"), "{stdout}");
     assert!(stdout.contains("otel (1.3.2 -> 1.3.3, patch)"), "{stdout}");
     assert!(
-        stdout.contains("propagated from dependency root (example.com/lib via otel/go.mod)"),
-        "{stdout}"
+        !stdout.contains("propagated from dependency root"),
+        "a require is a minimum, which 1.4.0 meets: {stdout}"
     );
     assert!(
         stdout.contains("go.mod (example.com/lib 1.3.2 -> 1.4.0)"),
         "{stdout}"
     );
-    assert!(stdout.contains("app (0.2.0 -> 0.2.1, patch)"), "{stdout}");
+    assert!(!stdout.contains("app ("), "{stdout}");
     assert!(!stdout.contains("remote ("), "{stdout}");
-    for name in ["v1.4.0", "otel/v1.3.3", "app/v0.2.1"] {
+    for name in ["v1.4.0", "otel/v1.3.3"] {
         repo.revparse_single(&format!("refs/tags/{name}"))
             .expect("find release tag");
     }
-    assert!(repo.revparse_single("refs/tags/remote/v0.1.1").is_err());
+    for name in ["app/v0.2.1", "remote/v0.1.1"] {
+        assert!(repo.revparse_single(&format!("refs/tags/{name}")).is_err());
+    }
 
     let read = |path: &str| fs::read_to_string(local.path().join(path)).expect("read Go file");
     assert_eq!(read("go.mod"), "module example.com/lib\n\ngo 1.24\n");
@@ -2130,7 +2336,7 @@ fn go_release_updates_the_requires_of_its_local_dependents() {
     );
     assert_eq!(
         read("app/go.mod"),
-        "module example.com/app\n\ngo 1.24\n\nrequire example.com/lib v1.4.0\n"
+        "module example.com/app\n\ngo 1.24\n\nrequire example.com/lib v1.3.2\n"
     );
     assert_eq!(
         read("remote/go.mod"),

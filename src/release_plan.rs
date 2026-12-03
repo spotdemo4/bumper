@@ -106,6 +106,8 @@ pub struct ReleasePlan {
     /// The module path of every Go module in the repository.
     pub go_module_paths: Vec<String>,
     pub current_versions: BTreeMap<PathBuf, String>,
+    /// Whether each package releases, by its absolute, canonical directory.
+    pub package_releases: BTreeMap<PathBuf, bool>,
 }
 
 impl ReleasePlan {
@@ -126,6 +128,7 @@ impl ReleasePlan {
                     )
                 })
                 .collect(),
+            package_releases: Some(self.package_releases.clone()),
         }
     }
 
@@ -258,6 +261,7 @@ pub fn build_release_plan(mut input: PlanInput<'_>) -> AppResult<ReleasePlan> {
         })
         .collect();
     let named_bumps = named_package_bumps(&states)?;
+    let package_releases = package_releases(input.known_packages, &states);
     let current_versions = states
         .iter()
         .filter(|(_, state)| !state.unversioned)
@@ -272,6 +276,7 @@ pub fn build_release_plan(mut input: PlanInput<'_>) -> AppResult<ReleasePlan> {
         go_files,
         go_module_paths: go.module_paths(),
         current_versions,
+        package_releases,
     })
 }
 
@@ -350,8 +355,9 @@ struct Propagation {
     go_files: BTreeMap<PathBuf, GoFilePlan>,
 }
 
-/// Releases packages whose dependencies on other bumped packages change, until no
-/// more packages release.
+/// Releases packages whose requirements on other bumped packages no longer accept their new
+/// versions, until no more packages release. A requirement that still accepts the new version
+/// only rises when its package releases anyway.
 fn propagate_dependencies(
     input: &PlanInput<'_>,
     go: &GoRepository,
@@ -377,6 +383,7 @@ fn propagate_dependencies(
                 .iter()
                 .map(|(root, bump)| (root.clone(), bump.version.clone()))
                 .collect(),
+            package_releases: Some(package_releases(input.known_packages, states)),
         };
         let mut round_files = BTreeMap::<PathBuf, DependencyFilePlan>::new();
 
@@ -411,9 +418,9 @@ fn propagate_dependencies(
                     continue;
                 }
                 let name = dependency.name().to_string();
-                // a lock file also records packages the owner doesn't depend on, whose
-                // versions change without releasing the owner
-                if dependencies.owner.contains(dependency) {
+                // a requirement that still accepts the new version, or a lock file, changes
+                // without releasing the owner
+                if dependencies.releasing.contains(dependency) {
                     let cause = owner_state
                         .reasons
                         .dependencies
@@ -574,14 +581,23 @@ fn go_repository(input: &PlanInput<'_>) -> GoRepository {
     }
 }
 
-/// Updates the modules that build against the local copy of each releasing Go module to
-/// require its new version. A module whose new major version its module path doesn't allow
-/// also moves to the path of that major, with those modules. They release as its dependents.
+/// Moves a Go module whose new major version its module path doesn't allow to the path of
+/// that major, with the modules that build against its local copy. They release as its
+/// dependents.
+///
+/// A `require` is a minimum version, which the new version always meets, so a module that
+/// releases anyway also requires the new version of each module it builds against locally, but
+/// that doesn't release a module on its own.
 fn plan_go_rewrites(
     go: &GoRepository,
     repo_root: &Path,
     states: &mut BTreeMap<PathBuf, PackageState>,
 ) -> AppResult<BTreeMap<PathBuf, GoFilePlan>> {
+    let releasing = states
+        .iter()
+        .filter(|(_, state)| state.impact().is_some())
+        .map(|(path, _)| path.clone())
+        .collect::<HashSet<_>>();
     let mut updates = BTreeMap::new();
     for module in &go.modules {
         let Some(state) = states.get(&module.package_path) else {
@@ -611,15 +627,8 @@ fn plan_go_rewrites(
     let module_paths = go.module_paths();
     let mut files = BTreeMap::new();
     for consumer in &go.modules {
-        let applicable = updates
-            .iter()
-            .filter(|(producer, _)| {
-                **producer == consumer.package_path
-                    || go.modules.iter().any(|module| {
-                        module.package_path == **producer && go.resolves_locally(consumer, module)
-                    })
-            })
-            .collect::<Vec<_>>();
+        let consumer_releases = releasing.contains(&consumer.package_path);
+        let applicable = applicable_go_updates(go, consumer, consumer_releases, &updates);
         if applicable.is_empty() {
             continue;
         }
@@ -649,7 +658,7 @@ fn plan_go_rewrites(
         }
 
         for (producer, update) in applicable {
-            if *producer == consumer.package_path {
+            if *producer == consumer.package_path || !update.moves() {
                 continue;
             }
             let touched = changed
@@ -686,6 +695,26 @@ fn plan_go_rewrites(
     plan_protobuf_rewrites(go, repo_root, &updates, &module_paths, &mut files)?;
 
     Ok(files)
+}
+
+/// The updates of `consumer`'s own module and of the modules it builds against locally that
+/// change it: every new module path, and every new version when `consumer_releases`.
+fn applicable_go_updates<'a>(
+    go: &GoRepository,
+    consumer: &GoModule,
+    consumer_releases: bool,
+    updates: &'a BTreeMap<PathBuf, ModuleUpdate>,
+) -> Vec<(&'a PathBuf, &'a ModuleUpdate)> {
+    updates
+        .iter()
+        .filter(|(producer, update)| {
+            **producer == consumer.package_path
+                || ((consumer_releases || update.moves())
+                    && go.modules.iter().any(|module| {
+                        module.package_path == **producer && go.resolves_locally(consumer, module)
+                    }))
+        })
+        .collect()
 }
 
 /// Moves the Go packages that .proto files and buf templates name for generated code along
@@ -836,6 +865,20 @@ fn drop_group_propagation(states: &mut BTreeMap<PathBuf, PackageState>, groups: 
                 .retain(|producer, _| !group.members.contains(producer));
         }
     }
+}
+
+/// Whether each known package releases, by its absolute, canonical directory.
+fn package_releases(
+    known_packages: &BTreeMap<PathBuf, Package>,
+    states: &BTreeMap<PathBuf, PackageState>,
+) -> BTreeMap<PathBuf, bool> {
+    known_packages
+        .iter()
+        .map(|(path, package)| {
+            let releases = states.get(path).and_then(PackageState::impact).is_some();
+            (package.root.clone(), releases)
+        })
+        .collect()
 }
 
 fn planned_version(state: &PackageState, impact: Impact) -> AppResult<String> {
@@ -1297,6 +1340,7 @@ mod tests {
                 .iter()
                 .map(|(path, version)| (PathBuf::from(path), version.to_string()))
                 .collect(),
+            package_releases: BTreeMap::new(),
         }
     }
 
