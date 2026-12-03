@@ -143,6 +143,7 @@ pub struct ChangedDependencies {
 }
 
 impl ChangedDependencies {
+    #[cfg(test)]
     fn releasing(releasing: BTreeSet<ChangedDependency>) -> Self {
         Self {
             releasing,
@@ -453,7 +454,10 @@ fn evaluate_dependency_update(
             )
         }
         DependencyFormat::GleamManifest => {
-            transform_gleam_manifest_dependencies(file, &source, &bumps.local)
+            let shipped = fs::read_to_string(file.with_file_name("gleam.toml"))
+                .ok()
+                .and_then(|source| gleam_dependencies(&source));
+            transform_gleam_manifest_dependencies(file, &source, &bumps.local, shipped.as_ref())
         }
     };
     let Some(transformed) = transformed else {
@@ -670,6 +674,11 @@ const PACKAGE_LOCK_RANGE_SECTIONS: [&str; 4] = [
     "optionalDependencies",
 ];
 
+/// The dependency maps of a local package entry in a `package-lock.json` that its users
+/// install, unlike `devDependencies`.
+const PACKAGE_LOCK_SHIPPED_SECTIONS: [&str; 3] =
+    ["dependencies", "peerDependencies", "optionalDependencies"];
+
 /// Updates the locked versions of bumped packages in a `package-lock.json`, and the ranges on
 /// them of its local package entries. A range that still accepts the new version only rises
 /// when `raise` returns `true` for the key of its entry, as the `package.json` that the entry
@@ -762,7 +771,8 @@ fn transform_package_lock_dependencies(
 }
 
 /// The names of the dependencies on a local directory, such as `file:..`, of the package that
-/// owns a `package-lock.json`, in the dependency maps of its root entry `packages[""]`.
+/// owns a `package-lock.json`, in the dependency maps of its root entry `packages[""]` that its
+/// users install. A dev dependency on a local directory doesn't reach them.
 ///
 /// A lockfileVersion 1 lock doesn't record the version of a local directory.
 fn package_lock_local_dependencies(root: &serde_json::Map<String, Value>) -> BTreeSet<String> {
@@ -773,7 +783,7 @@ fn package_lock_local_dependencies(root: &serde_json::Map<String, Value>) -> BTr
     else {
         return BTreeSet::new();
     };
-    PACKAGE_LOCK_RANGE_SECTIONS
+    PACKAGE_LOCK_SHIPPED_SECTIONS
         .iter()
         .filter_map(|section| entry.get(*section).and_then(Value::as_object))
         .flatten()
@@ -1087,7 +1097,8 @@ impl CargoTomlChanges<'_> {
 }
 
 /// The crates that a `Cargo.toml` only depends on by `path`, without a version requirement, in
-/// any of its dependency tables.
+/// the dependency tables that reach its users: `[dependencies]` and `[build-dependencies]`, and
+/// their `[target.*]` forms. `cargo publish` removes dev dependencies without a version.
 fn cargo_path_dependencies(source: &str) -> BTreeSet<String> {
     let Ok(doc) = source.parse::<toml_edit::DocumentMut>() else {
         return BTreeSet::new();
@@ -1109,10 +1120,11 @@ fn visit_cargo_path_dependencies(
     versioned: &mut BTreeSet<String>,
 ) {
     for (key, item) in table {
-        if !matches!(
-            key,
-            "dependencies" | "dev-dependencies" | "build-dependencies"
-        ) {
+        // `[workspace.dependencies]` only declares the dependencies that members inherit
+        if matches!(key, "dev-dependencies" | "workspace") {
+            continue;
+        }
+        if !matches!(key, "dependencies" | "build-dependencies") {
             if let Some(sub_table) = item.as_table() {
                 visit_cargo_path_dependencies(sub_table, workspace, path_only, versioned);
             }
@@ -1299,14 +1311,36 @@ fn cargo_lock_dependencies_of(segments: &[Vec<String>], name: &str) -> BTreeSet<
     names
 }
 
+/// The names under `[dependencies]` in a `gleam.toml`, which reach the package's users, unlike
+/// those under `[dev-dependencies]`.
+fn gleam_dependencies(source: &str) -> Option<BTreeSet<String>> {
+    let doc: toml_edit::DocumentMut = source.parse().ok()?;
+    Some(
+        doc.get("dependencies")
+            .and_then(toml_edit::Item::as_table_like)
+            .map(|dependencies| {
+                dependencies
+                    .iter()
+                    .map(|(name, _)| name.to_string())
+                    .collect()
+            })
+            .unwrap_or_default(),
+    )
+}
+
 /// Dependency update for a Gleam `manifest.toml`: sets the locked `version` of each
 /// `source = "local"` package whose `path`, relative to the manifest's directory, is a
 /// releasing package directory. Matches on the path rather than on the name, because a Gleam
 /// name can differ from its directory and Hex packages may share the old version.
+///
+/// The manifest doesn't say which dependencies are dev dependencies, so only the packages named
+/// in `shipped`, the `[dependencies]` of the owner's `gleam.toml`, release the owner. Every
+/// local package releases it when the `gleam.toml` can't be read.
 fn transform_gleam_manifest_dependencies(
     file: &Path,
     source: &str,
     local: &BTreeMap<PathBuf, VersionBump>,
+    shipped: Option<&BTreeSet<String>>,
 ) -> Option<DependencyTransform> {
     if local.is_empty() {
         return None;
@@ -1315,7 +1349,8 @@ fn transform_gleam_manifest_dependencies(
     let mut doc: toml_edit::DocumentMut = source.parse().ok()?;
     let packages = doc.get_mut("packages")?.as_array_mut()?;
 
-    let mut dependencies = BTreeSet::new();
+    let mut releasing = BTreeSet::new();
+    let mut others = BTreeSet::new();
     for package in packages.iter_mut() {
         let Some(package) = package.as_inline_table_mut() else {
             continue;
@@ -1350,15 +1385,21 @@ fn transform_gleam_manifest_dependencies(
         let decor = version.decor().clone();
         *version = toml_edit::Value::from(bump.new_version.as_str());
         *version.decor_mut() = decor;
-        dependencies.insert(ChangedDependency::Local { name, root });
+        let releases = shipped.is_none_or(|shipped| shipped.contains(&name));
+        let dependency = ChangedDependency::Local { name, root };
+        if releases {
+            releasing.insert(dependency);
+        } else {
+            others.insert(dependency);
+        }
     }
 
-    if dependencies.is_empty() {
+    if releasing.is_empty() && others.is_empty() {
         return None;
     }
     Some(DependencyTransform {
         content: doc.to_string(),
-        dependencies: ChangedDependencies::releasing(dependencies),
+        dependencies: ChangedDependencies { releasing, others },
     })
 }
 
@@ -2613,6 +2654,49 @@ mod tests {
     }
 
     #[test]
+    fn package_lock_dev_dependencies_on_a_local_directory_do_not_release_the_owner() {
+        let bumped = version_bumps(&[("@trevrpc/trevrpc-js", "1.14.0", "1.14.1")]);
+        let source = r#"{
+  "name": "@trevrpc/effect",
+  "lockfileVersion": 3,
+  "packages": {
+    "": {
+      "name": "@trevrpc/effect",
+      "version": "1.13.1",
+      "devDependencies": { "@trevrpc/trevrpc-js": "file:.." },
+      "peerDependencies": { "@trevrpc/trevrpc-js": "^1.14.0" }
+    },
+    "..": {
+      "name": "@trevrpc/trevrpc-js",
+      "version": "1.14.0",
+      "dev": true
+    },
+    "node_modules/@trevrpc/trevrpc-js": {
+      "resolved": "..",
+      "link": true
+    }
+  }
+}"#;
+
+        let transformed =
+            transform_package_lock_dependencies(source, &bumped, &|_| false).expect("transformed");
+
+        let v: Value = serde_json::from_str(&transformed.content).expect("parse");
+        assert_eq!(v["packages"][".."]["version"], "1.14.1");
+        assert_eq!(
+            v["packages"][""]["peerDependencies"]["@trevrpc/trevrpc-js"],
+            "^1.14.0"
+        );
+        assert_eq!(
+            transformed.dependencies,
+            ChangedDependencies {
+                releasing: BTreeSet::new(),
+                others: named(Ecosystem::Npm, &["@trevrpc/trevrpc-js"]),
+            }
+        );
+    }
+
+    #[test]
     fn package_lock_v1_locked_versions_do_not_release_the_owner() {
         let bumped = version_bumps(&[("pkg-a", "1.0.0", "1.1.0"), ("pkg-b", "2.0.0", "2.1.0")]);
         let source = r#"{
@@ -2884,6 +2968,7 @@ mod tests {
             "\n",
             "[workspace.dependencies]\n",
             "inherited = { path = \"inherited\" }\n",
+            "dev-inherited = { path = \"dev-inherited\" }\n",
             "\n",
             "[dependencies]\n",
             "local = { path = \"local\" }\n",
@@ -2893,13 +2978,21 @@ mod tests {
             "inherited.workspace = true\n",
             "both = { path = \"both\" }\n",
             "\n",
-            "[target.'cfg(unix)'.dev-dependencies.unix]\n",
+            "[target.'cfg(unix)'.build-dependencies.unix]\n",
             "path = \"unix\"\n",
             "\n",
             "[build-dependencies]\n",
             "both = { path = \"both\", version = \"1.0.0\" }\n",
+            "\n",
+            "[dev-dependencies]\n",
+            "tested = { path = \"tested\" }\n",
+            "dev-inherited.workspace = true\n",
+            "\n",
+            "[target.'cfg(unix)'.dev-dependencies.unix-tested]\n",
+            "path = \"unix-tested\"\n",
         );
 
+        // dev dependencies, including those inherited from the workspace, don't count
         assert_eq!(
             cargo_path_dependencies(source),
             BTreeSet::from(
@@ -3171,6 +3264,75 @@ mod tests {
                 "{ name = \"library\", version = \"1.11.1\"",
                 "{ name = \"library\", version = \"1.12.0\""
             )
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gleam_manifest_dev_dependencies_do_not_release_the_owner() {
+        let dir = temp_path("gleam-manifest-dev");
+        let library = dir.join("library");
+        let tested = dir.join("tested");
+        let app = dir.join("app");
+        for directory in [&library, &tested, &app] {
+            fs::create_dir_all(directory).expect("create package dir");
+        }
+        let manifest = app.join("manifest.toml");
+        let source = concat!(
+            "packages = [\n",
+            "  { name = \"library\", version = \"1.0.0\", build_tools = [\"gleam\"], requirements = [], source = \"local\", path = \"../library\" },\n",
+            "  { name = \"tested\", version = \"1.0.0\", build_tools = [\"gleam\"], requirements = [], source = \"local\", path = \"../tested\" },\n",
+            "]\n",
+        );
+        let library_root = fs::canonicalize(&library).expect("canonicalize library");
+        let tested_root = fs::canonicalize(&tested).expect("canonicalize tested");
+        let bump = VersionBump {
+            old_version: "1.0.0".to_string(),
+            new_version: "1.0.1".to_string(),
+        };
+        let local = BTreeMap::from([
+            (library_root.clone(), bump.clone()),
+            (tested_root.clone(), bump),
+        ]);
+        let library = ChangedDependency::Local {
+            name: "library".to_string(),
+            root: library_root,
+        };
+        let tested = ChangedDependency::Local {
+            name: "tested".to_string(),
+            root: tested_root,
+        };
+        let shipped = gleam_dependencies(concat!(
+            "name = \"app\"\n",
+            "version = \"1.0.0\"\n",
+            "\n",
+            "[dependencies]\n",
+            "library = { path = \"../library\" }\n",
+            "\n",
+            "[dev-dependencies]\n",
+            "tested = { path = \"../tested\" }\n",
+        ));
+
+        let transformed =
+            transform_gleam_manifest_dependencies(&manifest, source, &local, shipped.as_ref())
+                .expect("transformed");
+
+        assert_eq!(transformed.content, source.replace("1.0.0", "1.0.1"));
+        assert_eq!(
+            transformed.dependencies,
+            ChangedDependencies {
+                releasing: BTreeSet::from([library.clone()]),
+                others: BTreeSet::from([tested.clone()]),
+            }
+        );
+
+        // without a readable `gleam.toml`, every local package releases the owner
+        let transformed = transform_gleam_manifest_dependencies(&manifest, source, &local, None)
+            .expect("transformed");
+        assert_eq!(
+            transformed.dependencies,
+            ChangedDependencies::releasing(BTreeSet::from([library, tested]))
         );
 
         let _ = fs::remove_dir_all(dir);

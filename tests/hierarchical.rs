@@ -1287,10 +1287,20 @@ fn gleam_manifest_path_dependencies_release_the_dependent_package() {
         "library = { path = \"../library-erlang\" }\n",
     );
     fs::write(local.path().join("app/manifest.toml"), manifest).expect("write app manifest.toml");
+    // the manifest doesn't say that tested only tests against the library
+    fs::create_dir_all(local.path().join("tested")).expect("create tested");
+    fs::write(
+        local.path().join("tested/gleam.toml"),
+        "name = \"tested\"\nversion = \"3.0.0\"\n\n[dev-dependencies]\nlibrary = { path = \"../library-erlang\" }\n",
+    )
+    .expect("write tested gleam.toml");
+    fs::write(local.path().join("tested/manifest.toml"), manifest)
+        .expect("write tested manifest.toml");
     let baseline = commit_all(&repo, "chore: initialize workspace");
     tag(&repo, "v1.0.0", baseline);
     tag(&repo, "library-erlang/v1.11.1", baseline);
     tag(&repo, "app/v2.0.0", baseline);
+    tag(&repo, "tested/v3.0.0", baseline);
     fs::write(local.path().join("library-erlang/README.md"), "library\n")
         .expect("write library readme");
     commit_all(&repo, "feat: add library readme");
@@ -1321,13 +1331,21 @@ fn gleam_manifest_path_dependencies_release_the_dependent_package() {
         .expect("find library tag");
     repo.revparse_single("refs/tags/app/v2.0.1")
         .expect("find dependent app tag");
+    let updated = manifest.replace(
+        "{ name = \"library\", version = \"1.11.1\"",
+        "{ name = \"library\", version = \"1.12.0\"",
+    );
     assert_eq!(
         fs::read_to_string(local.path().join("app/manifest.toml")).expect("read app manifest"),
-        manifest.replace(
-            "{ name = \"library\", version = \"1.11.1\"",
-            "{ name = \"library\", version = \"1.12.0\""
-        )
+        updated
     );
+    assert!(stdout.contains("tested: (skipped)"), "{stdout}");
+    assert_eq!(
+        fs::read_to_string(local.path().join("tested/manifest.toml"))
+            .expect("read tested manifest"),
+        updated
+    );
+    assert!(repo.revparse_single("refs/tags/tested/v3.0.1").is_err());
     assert!(
         repo.statuses(None)
             .expect("read statuses")
@@ -1364,10 +1382,41 @@ fn npm_dependents_only_release_when_their_range_rejects_the_new_version() {
         "  }\n",
         "}\n",
     );
+    // tested against the library next to it, which its users get through the peer range
+    let linked_manifest = manifest(
+        "linked",
+        "1.13.1",
+        ",\n  \"devDependencies\": {\"library\": \"file:../library\"},\n  \"peerDependencies\": {\"library\": \"^1.14.0\"}",
+    );
+    let linked_lock = concat!(
+        "{\n",
+        "  \"name\": \"linked\",\n",
+        "  \"lockfileVersion\": 3,\n",
+        "  \"packages\": {\n",
+        "    \"\": {\n",
+        "      \"name\": \"linked\",\n",
+        "      \"version\": \"1.13.1\",\n",
+        "      \"devDependencies\": {\"library\": \"file:../library\"},\n",
+        "      \"peerDependencies\": {\"library\": \"^1.14.0\"}\n",
+        "    },\n",
+        "    \"../library\": {\n",
+        "      \"name\": \"library\",\n",
+        "      \"version\": \"1.14.0\",\n",
+        "      \"dev\": true\n",
+        "    },\n",
+        "    \"node_modules/library\": {\n",
+        "      \"resolved\": \"../library\",\n",
+        "      \"link\": true\n",
+        "    }\n",
+        "  }\n",
+        "}\n",
+    );
     let (local, _remote, repo) = files_fixture(
         "npm-ranges",
         &[
             ("package.json", &manifest("root", "1.0.0", "")),
+            ("linked/package.json", &linked_manifest),
+            ("linked/package-lock.json", linked_lock),
             (
                 "bumper.toml",
                 "[groups.pair]\npackages = [\"exact\", \"grouped\"]\n",
@@ -1394,6 +1443,7 @@ fn npm_dependents_only_release_when_their_range_rejects_the_new_version() {
         "v1.0.0",
         "library/v1.14.0",
         "caret/v1.13.1",
+        "linked/v1.13.1",
         "exact/v1.0.0",
         "grouped/v1.0.0",
         "busy/v2.0.0",
@@ -1425,6 +1475,16 @@ fn npm_dependents_only_release_when_their_range_rejects_the_new_version() {
         caret_lock.replace("\"version\": \"1.14.0\"", "\"version\": \"1.14.1\"")
     );
     assert!(repo.revparse_single("refs/tags/caret/v1.13.2").is_err());
+
+    // a dev dependency on the library's directory doesn't reach linked's users, so only its
+    // peer range decides
+    assert!(stdout.contains("linked: (skipped)"), "{stdout}");
+    assert_eq!(read("linked/package.json"), linked_manifest);
+    assert_eq!(
+        read("linked/package-lock.json"),
+        linked_lock.replace("\"version\": \"1.14.0\"", "\"version\": \"1.14.1\"")
+    );
+    assert!(repo.revparse_single("refs/tags/linked/v1.13.2").is_err());
 
     // an exact version doesn't accept 1.14.1
     assert!(
@@ -1469,6 +1529,7 @@ fn cargo_dependents_only_release_when_their_requirement_rejects_the_new_version(
         )
     };
     let caret_manifest = "[package]\nname = \"caret\"\nversion = \"2.0.0\"\n\n[dependencies]\nlibrary = { version = \"1.14.0\", path = \"../library\" }\n";
+    let tested_manifest = "[package]\nname = \"tested\"\nversion = \"2.0.0\"\n\n[dev-dependencies]\nlibrary = { path = \"../library\" }\n";
     let (local, _remote, repo) = files_fixture(
         "cargo-requirements",
         &[
@@ -1487,10 +1548,18 @@ fn cargo_dependents_only_release_when_their_requirement_rejects_the_new_version(
                 "[package]\nname = \"app\"\nversion = \"2.0.0\"\n\n[dependencies]\nlibrary = { path = \"../library\" }\n",
             ),
             ("app/Cargo.lock", &lock("app")),
+            ("tested/Cargo.toml", tested_manifest),
+            ("tested/Cargo.lock", &lock("tested")),
         ],
     );
     let baseline = commit_all(&repo, "chore: initialize workspace");
-    for name in ["v1.0.0", "library/v1.14.0", "caret/v2.0.0", "app/v2.0.0"] {
+    for name in [
+        "v1.0.0",
+        "library/v1.14.0",
+        "caret/v2.0.0",
+        "app/v2.0.0",
+        "tested/v2.0.0",
+    ] {
         tag(&repo, name, baseline);
     }
     fs::write(local.path().join("library/lib.rs"), "pub fn f() {}\n").expect("write library");
@@ -1518,6 +1587,13 @@ fn cargo_dependents_only_release_when_their_requirement_rejects_the_new_version(
     assert_eq!(read("caret/Cargo.toml"), caret_manifest);
     assert_eq!(read("caret/Cargo.lock"), updated("caret"));
     assert!(repo.revparse_single("refs/tags/caret/v2.0.1").is_err());
+
+    // `cargo publish` removes a dev dependency without a version, so tested only tests
+    // against the library's directory
+    assert!(stdout.contains("tested: (skipped)"), "{stdout}");
+    assert_eq!(read("tested/Cargo.toml"), tested_manifest);
+    assert_eq!(read("tested/Cargo.lock"), updated("tested"));
+    assert!(repo.revparse_single("refs/tags/tested/v2.0.1").is_err());
 
     // app builds against the library's directory, with no requirement that accepts it
     assert!(
