@@ -68,7 +68,7 @@ inputs:
 
 runs:
   using: docker
-  image: docker://ghcr.io/spotdemo4/bumper:1.1.0
+  image: docker://ghcr.io/spotdemo4/bumper:1.2.0
   env:
     PATHS: ${{ inputs.files }}
     IGNORE_DIRECTORIES: ${{ inputs.ignore_directories }}

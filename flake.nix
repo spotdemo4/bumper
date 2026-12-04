@@ -103,7 +103,7 @@
           default = pkgs.trev.libs.mkRustPackage (
             final: with pkgs.lib; {
               pname = "bumper";
-              version = "1.1.0";
+              version = "1.2.0";
 
               src = fileset.toSource {
                 root = ./.;
