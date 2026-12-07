@@ -28,6 +28,7 @@ const MARKER_NAMES: &[&str] = &[
     "build.gradle",
     "build.gradle.kts",
     "go.mod",
+    "Package.swift",
 ];
 
 /// Returns whether `directory` contains a supported, valid package marker.
@@ -81,7 +82,7 @@ pub fn marker_package_directory(marker: &Path) -> Option<&Path> {
 
 /// Reads the version from the first valid package marker that stores one.
 ///
-/// Versionless formats such as Go modules return `None`.
+/// Versionless formats such as Go modules and Swift packages return `None`.
 pub fn package_version(directory: impl AsRef<Path>) -> Option<String> {
     for path in package_markers(directory) {
         let version = match path.file_name().and_then(|name| name.to_str()) {
@@ -95,7 +96,8 @@ pub fn package_version(directory: impl AsRef<Path>) -> Option<String> {
             Some("CMakeLists.txt") => cmake_version(&path),
             Some("build.gradle" | "build.gradle.kts") => gradle_version(&path),
             Some(name) if is_app_src_name(name) => app_src_version(&path),
-            // go.mod has no version, and `is_package_marker` accepts no other names
+            // go.mod and Package.swift have no version, and `is_package_marker` accepts no
+            // other names
             _ => None,
         };
         if version.as_deref().is_some_and(is_release_version) {
@@ -123,6 +125,7 @@ pub fn is_package_marker(path: impl AsRef<Path>) -> bool {
         Some("CMakeLists.txt") => is_cmake(path),
         Some("build.gradle" | "build.gradle.kts") => is_gradle(path),
         Some("go.mod") => is_go_mod(path),
+        Some("Package.swift") => is_swift_package(path),
         Some(_) if is_app_src_path(path) => is_app_src(path),
         _ => false,
     }
@@ -458,6 +461,59 @@ fn is_go_mod(path: &Path) -> bool {
     read_module_path(path).is_some()
 }
 
+/// Returns whether `path` is a Swift package manifest: one that starts with a
+/// `// swift-tools-version:` comment, as `SwiftPM` requires, and creates a
+/// `Package` outside of comments.
+fn is_swift_package(path: &Path) -> bool {
+    let Some(source) = read(path) else {
+        return false;
+    };
+    let source = source.strip_prefix('\u{feff}').unwrap_or(&source);
+    source
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(is_swift_tools_version)
+        && has_swift_package_initializer(&strip_c_style_comments(source))
+}
+
+/// Returns whether `line` is a tools version comment such as
+/// `// swift-tools-version:5.9` or `// swift-tools-version: 6.0`.
+fn is_swift_tools_version(line: &str) -> bool {
+    const LABEL: &str = "swift-tools-version";
+    let Some(rest) = line.trim_start().strip_prefix("//") else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    rest.get(..LABEL.len())
+        .is_some_and(|label| label.eq_ignore_ascii_case(LABEL))
+        && rest
+            .get(LABEL.len()..)
+            .and_then(|rest| rest.trim_start().strip_prefix(':'))
+            .is_some_and(|version| {
+                version
+                    .trim_start()
+                    .starts_with(|c: char| c.is_ascii_digit())
+            })
+}
+
+fn has_swift_package_initializer(source: &str) -> bool {
+    source.match_indices("Package").any(|(start, keyword)| {
+        let (Some(before), Some(after)) = (
+            source.get(..start),
+            source
+                .get(start..)
+                .and_then(|rest| rest.get(keyword.len()..)),
+        ) else {
+            return false;
+        };
+        let before_is_identifier = before
+            .chars()
+            .next_back()
+            .is_some_and(|character| character.is_alphanumeric() || character == '_');
+        !before_is_identifier && after.trim_start().starts_with('(')
+    })
+}
+
 fn is_app_src(path: &Path) -> bool {
     nonempty(app_src_version(path).as_deref())
 }
@@ -656,6 +712,44 @@ mod tests {
         assert!(is_versioned_package(&factored));
         assert_eq!(package_version(factored), None);
         for directory in [missing_module, duplicate, extra_argument] {
+            assert!(!is_versioned_package(directory));
+        }
+    }
+
+    #[test]
+    fn recognizes_swift_packages_without_a_version() {
+        let temp = TempDir::new();
+        let package = temp.mkdir("swift");
+        temp.write(
+            "swift/Package.swift",
+            "// swift-tools-version:5.9\nimport PackageDescription\n\nlet package = Package(\n    name: \"Demo\",\n    dependencies: [.package(url: \"https://example.com/lib.git\", from: \"1.2.3\")]\n)\n",
+        );
+        let spaced = temp.mkdir("spaced");
+        temp.write(
+            "spaced/Package.swift",
+            "\u{feff}//  Swift-Tools-Version: 6.0;(swiftlang-6.0)\nimport PackageDescription\nlet package = Package (name: \"Spaced\")\n",
+        );
+        let missing_tools_version = temp.mkdir("missing-tools-version");
+        temp.write(
+            "missing-tools-version/Package.swift",
+            "import PackageDescription\nlet package = Package(name: \"Demo\")\n",
+        );
+        let late_tools_version = temp.mkdir("late-tools-version");
+        temp.write(
+            "late-tools-version/Package.swift",
+            "import PackageDescription\n// swift-tools-version:5.9\nlet package = Package(name: \"Demo\")\n",
+        );
+        let missing_package = temp.mkdir("missing-package");
+        temp.write(
+            "missing-package/Package.swift",
+            "// swift-tools-version:5.9\nimport PackageDescription\n// let package = Package(name: \"Demo\")\nlet other = MyPackage(name: \"Demo\")\n",
+        );
+
+        for directory in [&package, &spaced] {
+            assert!(is_versioned_package(directory));
+            assert_eq!(package_version(directory), None);
+        }
+        for directory in [missing_tools_version, late_tools_version, missing_package] {
             assert!(!is_versioned_package(directory));
         }
     }

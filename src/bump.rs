@@ -331,7 +331,9 @@ fn evaluate_typed_change(
         }
         "build.zig.zon" => replace_line_value(file, ".version", new_version, write),
         "gleam.toml" => bump_toml_path(file, &["version"], new_version, write),
-        "go.mod" => Ok(false),
+        // these formats have no version to update, and their dependency versions
+        // mustn't be replaced literally
+        "go.mod" | "Package.swift" => Ok(false),
         _ if is_app_src_name(name) => bump_app_src(file, new_version, write),
         // case-sensitive, as documented
         _ if name.starts_with("openapi") && file.extension() == Some(OsStr::new("yaml")) => {

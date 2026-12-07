@@ -423,6 +423,66 @@ fn go_module_without_a_file_version_bumps_its_existing_package_tag() {
 }
 
 #[test]
+fn swift_package_without_a_file_version_bumps_its_existing_package_tag() {
+    let local = TempDir::new("swift-package-local");
+    let remote = TempDir::new("swift-package-remote");
+    let repo = Repository::init(local.path()).expect("init repository");
+    Repository::init_bare(remote.path()).expect("init bare remote");
+    repo.remote("origin", remote.path().to_str().expect("UTF-8 remote path"))
+        .expect("add remote");
+    fs::create_dir_all(local.path().join("packages/kit/Sources/Kit"))
+        .expect("create Swift package");
+    let manifest = "// swift-tools-version:5.9\nimport PackageDescription\n\nlet package = Package(\n    name: \"Kit\",\n    dependencies: [\n        .package(url: \"https://example.com/lib.git\", from: \"2.3.4\"),\n    ],\n    targets: [.target(name: \"Kit\")]\n)\n";
+    fs::write(local.path().join("packages/kit/Package.swift"), manifest)
+        .expect("write Package.swift");
+    fs::write(
+        local.path().join("packages/kit/Sources/Kit/Kit.swift"),
+        "public func kit() {}\n",
+    )
+    .expect("write Swift source");
+    let baseline = commit_all(&repo, "chore: initialize Swift package");
+    tag(&repo, "v1.0.0", baseline);
+    tag(&repo, "packages/kit/v2.3.4", baseline);
+    fs::write(
+        local.path().join("packages/kit/Sources/Kit/Kit.swift"),
+        "public func kit() { print(\"fixed\") }\n",
+    )
+    .expect("update Swift source");
+    let changed = commit_all(&repo, "fix: repair kit");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_bumper"))
+        .current_dir(local.path())
+        .args(["--no-push"])
+        .output()
+        .expect("run bumper");
+
+    assert!(
+        output.status.success(),
+        "bumper failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Release plan:\n. (1.0.0 -> 1.0.1, patch)"));
+    assert!(stdout.contains("propagated from child packages/kit"));
+    assert!(stdout.contains("kit (2.3.4 -> 2.3.5, patch)"));
+    assert!(!stdout.contains("Package.swift"));
+    let package_tag = repo
+        .revparse_single("refs/tags/packages/kit/v2.3.5")
+        .expect("find Swift package tag")
+        .peel_to_commit()
+        .expect("peel Swift package tag");
+    assert_eq!(package_tag.id(), changed);
+    repo.revparse_single("refs/tags/v1.0.1")
+        .expect("find propagated root tag");
+    assert_eq!(
+        fs::read_to_string(local.path().join("packages/kit/Package.swift"))
+            .expect("read Package.swift"),
+        manifest
+    );
+}
+
+#[test]
 fn untagged_package_uses_its_manifest_version() {
     let local = TempDir::new("untagged-manifest-local");
     let remote = TempDir::new("untagged-manifest-remote");

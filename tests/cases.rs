@@ -370,6 +370,22 @@ fn erlang_case_updates_app_src_file() {
 }
 
 #[test]
+fn swift_case_leaves_versionless_manifest_alone() {
+    let dir = copy_fixture("swift");
+    let manifest = dir.join("Package.swift");
+    let original = fs::read_to_string(&manifest).expect("read Package.swift");
+
+    // the dependency's `from: "1.2.3"` must not be mistaken for the package version
+    let change = apply_typed_change(&manifest, "1.2.3", "1.2.4").expect("bump Package.swift");
+
+    assert_eq!(change, TypedChange::Unchanged);
+    assert_eq!(
+        fs::read_to_string(manifest).expect("read Package.swift"),
+        original
+    );
+}
+
+#[test]
 fn nix_case_updates_flake_files() {
     let dir = copy_fixture("nix");
 
