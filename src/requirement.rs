@@ -197,37 +197,378 @@ fn gradle_dynamic_accepts(spec: &str, version: &str) -> Option<bool> {
         let order = gradle_compare(version, bound)?;
         Some(order == wanted || (inclusive && order == Ordering::Equal))
     };
+    // an exclusive upper bound also excludes the versions that start with it, such as
+    // `2.0-rc1` for `2.0)`
+    let prefixed = closing != ']' && {
+        let bound = gradle_parts(high.trim());
+        !bound.is_empty() && gradle_parts(version).starts_with(&bound)
+    };
     accepted(low, opening == '[', Ordering::Greater)
         .zip(accepted(high, closing == ']', Ordering::Less))
-        .map(|(low, high)| low && high)
+        .map(|(low, high)| low && high && !prefixed)
 }
 
-/// Compares the Gradle versions `left` and `right` by their numeric parts, with a missing part
-/// counting as zero, and a version with a qualifier such as `-rc1` before the same version
-/// without one. `None` when either doesn't start with a number.
+/// A part of a Gradle version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GradlePart<'a> {
+    Number(u64),
+    Text(&'a str),
+}
+
+/// The parts of a Gradle version, split at `.`, `-`, `_` and `+` and between digits and
+/// letters, so `1.0-rc1` is `1`, `0`, `rc` and `1`.
+fn gradle_parts(version: &str) -> Vec<GradlePart<'_>> {
+    let mut parts = Vec::new();
+    for piece in version.split(['.', '-', '_', '+']) {
+        let mut rest = piece;
+        while let Some(first) = rest.chars().next() {
+            let digits = first.is_ascii_digit();
+            let end = rest
+                .find(|c: char| c.is_ascii_digit() != digits)
+                .unwrap_or(rest.len());
+            let (part, remaining) = rest.split_at(end);
+            parts.push(match part.parse() {
+                Ok(number) if digits => GradlePart::Number(number),
+                _ => GradlePart::Text(part),
+            });
+            rest = remaining;
+        }
+    }
+    parts
+}
+
+/// The rank of a non-numeric part of a Gradle version: `dev` comes before every other part,
+/// and `rc`, `snapshot`, `final`, `ga`, `release` and `sp` after them, in that order.
+fn gradle_text_rank(text: &str) -> usize {
+    const SPECIAL: [&str; 6] = ["rc", "snapshot", "final", "ga", "release", "sp"];
+    let lower = text.to_ascii_lowercase();
+    if lower == "dev" {
+        return 0;
+    }
+    SPECIAL
+        .iter()
+        .position(|special| *special == lower)
+        .map_or(1, |position| position.saturating_add(2))
+}
+
+/// Compares the Gradle versions `left` and `right` by Gradle's version ordering, or `None`
+/// when either doesn't start with a number.
+///
+/// Numeric parts compare as numbers and come after non-numeric ones, which compare
+/// alphabetically, except for the special ones of [`gradle_text_rank`]. A version with an
+/// extra numeric part comes after the same version without it, even when the part is zero
+/// (`1.1 < 1.1.0`), and one with an extra non-numeric part before it (`1.1-rc < 1.1`).
+///
+/// See <https://docs.gradle.org/current/userguide/dependency_versions.html#sec:version-ordering>.
 fn gradle_compare(left: &str, right: &str) -> Option<Ordering> {
-    let parse = |version: &str| -> Option<(Vec<u64>, bool)> {
-        let version = version.trim();
-        let end = version
-            .find(|c: char| !c.is_ascii_digit() && c != '.')
-            .unwrap_or(version.len());
-        let (numbers, qualifier) = version.split_at_checked(end)?;
-        let numbers = numbers
-            .split('.')
-            .filter(|part| !part.is_empty())
-            .map(|part| part.parse().ok())
-            .collect::<Option<Vec<u64>>>()?;
-        (!numbers.is_empty()).then_some((numbers, !qualifier.is_empty()))
+    let left = gradle_parts(left.trim());
+    let right = gradle_parts(right.trim());
+    if !matches!(left.first(), Some(GradlePart::Number(_)))
+        || !matches!(right.first(), Some(GradlePart::Number(_)))
+    {
+        return None;
+    }
+    for (left, right) in left.iter().zip(&right) {
+        let order = match (left, right) {
+            (GradlePart::Number(left), GradlePart::Number(right)) => left.cmp(right),
+            (GradlePart::Number(_), GradlePart::Text(_)) => Ordering::Greater,
+            (GradlePart::Text(_), GradlePart::Number(_)) => Ordering::Less,
+            (GradlePart::Text(left), GradlePart::Text(right)) => gradle_text_rank(left)
+                .cmp(&gradle_text_rank(right))
+                .then_with(|| left.cmp(right)),
+        };
+        if order != Ordering::Equal {
+            return Some(order);
+        }
+    }
+    let extra = |longer: &[GradlePart<'_>], shorter: &[GradlePart<'_>]| {
+        longer.get(shorter.len()).map(|part| match part {
+            GradlePart::Number(_) => Ordering::Greater,
+            GradlePart::Text(_) => Ordering::Less,
+        })
     };
-    let (left, left_qualified) = parse(left)?;
-    let (right, right_qualified) = parse(right)?;
-    let length = left.len().max(right.len());
-    let part = |parts: &[u64], index: usize| parts.get(index).copied().unwrap_or_default();
-    let order = (0..length)
-        .map(|index| part(&left, index).cmp(&part(&right, index)))
-        .find(|order| *order != Ordering::Equal)
-        .unwrap_or(Ordering::Equal);
-    Some(order.then(right_qualified.cmp(&left_qualified)))
+    Some(
+        extra(&left, &right)
+            .or_else(|| extra(&right, &left).map(Ordering::reverse))
+            .unwrap_or(Ordering::Equal),
+    )
+}
+
+/// What a version in a requirement bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// A version that names a release line at its precision, as in `~1.4`, `1.4.x`, `1.4.+`,
+    /// `=1.4.0` or `1.4.0!!`.
+    Line,
+    /// A lower bound, as in `>=1.4.0` or `[1.4,`.
+    Lower,
+    /// An upper bound, as in `<1.5` or `,1.5)`, and whether it includes itself.
+    Upper { inclusive: bool },
+}
+
+/// A version in a requirement.
+struct Literal {
+    /// The byte range of its numeric parts, without a wildcard such as `.x` after them.
+    range: std::ops::Range<usize>,
+    parts: Vec<u64>,
+    /// Whether a wildcard such as `.x`, `.*` or `.+` follows it.
+    wildcard: bool,
+    /// Whether a pre-release or build such as `-beta.1` follows it.
+    suffixed: bool,
+}
+
+impl Literal {
+    /// How many parts it names as an upper bound: all of them before a wildcard, or else up to
+    /// its last part that isn't zero, since `1.5.0` in `<1.5.0` bounds the `1.5` line.
+    fn precision(&self) -> usize {
+        if self.wildcard {
+            return self.parts.len();
+        }
+        self.parts
+            .iter()
+            .rposition(|part| *part != 0)
+            .map_or(1, |position| position.saturating_add(1))
+    }
+
+    /// How many parts it names of `old`'s release line, as a version of its own or a lower
+    /// bound, or `None` when it doesn't name it: all of its parts before a wildcard, or else
+    /// the most parts that match `old` with only zeros after them. So `~1.0.0` names the `1.0`
+    /// line of `1.0.2`, and `^1.0.0` the `1` line of `1.4.3`, but `>=1.2.0` names no line of
+    /// `1.4.3`, since moving it to that line would lower it.
+    fn line_precision(&self, old: &[u64]) -> Option<usize> {
+        let names = |precision: usize| self.parts.get(..precision) == old.get(..precision);
+        if self.wildcard {
+            let precision = self.parts.len();
+            return names(precision).then_some(precision);
+        }
+        (1..=self.parts.len()).rev().find(|precision| {
+            names(*precision)
+                && self
+                    .parts
+                    .get(*precision..)
+                    .is_some_and(|rest| rest.iter().all(|part| *part == 0))
+        })
+    }
+
+    /// The first `precision` parts of `version`, with zeros after them for each other part
+    /// this version writes.
+    fn at(&self, version: &[u64], precision: usize) -> Vec<u64> {
+        let width = if self.wildcard {
+            precision
+        } else {
+            self.parts.len()
+        };
+        (0..width)
+            .map(|index| {
+                if index < precision {
+                    version.get(index).copied().unwrap_or_default()
+                } else {
+                    0
+                }
+            })
+            .collect()
+    }
+}
+
+/// The versions in `requirement`: runs of numbers separated by dots, not inside another
+/// version's pre-release or build.
+fn literals(requirement: &str) -> Vec<Literal> {
+    let bytes = requirement.as_bytes();
+    let mut literals = Vec::new();
+    let mut index = 0_usize;
+    while let Some(&byte) = bytes.get(index) {
+        let previous = index
+            .checked_sub(1)
+            .and_then(|previous| bytes.get(previous));
+        let before = index.checked_sub(2).and_then(|before| bytes.get(before));
+        let attached = previous.is_some_and(|previous| {
+            let prefixed =
+                matches!(previous, b'v' | b'V') && !before.is_some_and(u8::is_ascii_alphanumeric);
+            !prefixed && (previous.is_ascii_alphanumeric() || b".-+_".contains(previous))
+        });
+        if !byte.is_ascii_digit() || attached {
+            index = index.saturating_add(1);
+            continue;
+        }
+        let start = index;
+        let mut end = index;
+        while let Some(&next) = bytes.get(end) {
+            let dot_digit = next == b'.'
+                && bytes
+                    .get(end.saturating_add(1))
+                    .is_some_and(u8::is_ascii_digit);
+            if next.is_ascii_digit() || dot_digit {
+                end = end.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        let Some(parts) = requirement.get(start..end).and_then(|numbers| {
+            numbers
+                .split('.')
+                .map(|part| part.parse().ok())
+                .collect::<Option<Vec<u64>>>()
+        }) else {
+            index = end.max(start.saturating_add(1));
+            continue;
+        };
+        let mut next = end;
+        let mut wildcard = false;
+        while bytes.get(next) == Some(&b'.')
+            && bytes
+                .get(next.saturating_add(1))
+                .is_some_and(|byte| b"xX*+".contains(byte))
+        {
+            wildcard = true;
+            next = next.saturating_add(2);
+        }
+        let suffixed = !wildcard
+            && matches!(bytes.get(next), Some(b'-' | b'+'))
+            && bytes
+                .get(next.saturating_add(1))
+                .is_some_and(u8::is_ascii_alphanumeric);
+        if suffixed {
+            while bytes
+                .get(next)
+                .is_some_and(|byte| byte.is_ascii_alphanumeric() || b".-+".contains(byte))
+            {
+                next = next.saturating_add(1);
+            }
+        }
+        literals.push(Literal {
+            range: start..end,
+            parts,
+            wildcard,
+            suffixed,
+        });
+        index = next.max(end);
+    }
+    literals
+}
+
+/// The role of the version at `range` in `requirement`.
+fn role(requirement: &str, range: &std::ops::Range<usize>) -> Role {
+    // a Maven range such as `[1.4,1.5)`, maybe followed by `!!` and a preferred version
+    let trimmed = requirement.trim_start();
+    let offset = requirement.len().saturating_sub(trimmed.len());
+    if trimmed.starts_with(['[', '(', ']'])
+        && let Some(comma) = requirement.find(',')
+        && let Some(closing) = requirement
+            .get(comma..)
+            .and_then(|rest| rest.find([']', ')', '[']))
+            .map(|position| comma.saturating_add(position))
+    {
+        if range.start > offset && range.end <= comma {
+            return Role::Lower;
+        }
+        if range.start > comma && range.end <= closing {
+            let inclusive = requirement
+                .get(closing..)
+                .is_some_and(|rest| rest.starts_with(']'));
+            return Role::Upper { inclusive };
+        }
+    }
+    let before = requirement.get(..range.start).unwrap_or_default();
+    let after = requirement.get(range.end..).unwrap_or_default();
+    // an npm hyphen range such as `1.4.0 - 1.5`
+    let hyphen = |text: &str| {
+        let text = text.trim_start();
+        text.starts_with('-')
+            && text.len() > 1
+            && text
+                .get(1..)
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    };
+    let after_version =
+        after.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || ".-+*".contains(c));
+    if after_version.starts_with(char::is_whitespace) && hyphen(after_version) {
+        return Role::Lower;
+    }
+    let before = before.strip_suffix(['v', 'V']).unwrap_or(before).trim_end();
+    if before.ends_with('-')
+        && before
+            .strip_suffix('-')
+            .is_some_and(|rest| rest.ends_with(char::is_whitespace))
+    {
+        return Role::Upper { inclusive: true };
+    }
+    let operator_start = before
+        .rfind(|c: char| !"<>=~^!".contains(c))
+        .map_or(0, |position| position.saturating_add(1));
+    let operator = before.get(operator_start..).unwrap_or_default();
+    if operator.starts_with('<') {
+        Role::Upper {
+            inclusive: operator.contains('='),
+        }
+    } else if operator.starts_with('>') {
+        Role::Lower
+    } else {
+        Role::Line
+    }
+}
+
+/// `requirement` shifted to accept `new`, the version a package releases after `old`, or
+/// `None` when nothing in it moves.
+///
+/// Each version moves by its role, at its own precision. One that names `old`'s release line,
+/// as a lower bound or as the line itself, moves to `new`'s line: `~1.4` and `1.4.x` become
+/// `~1.5` and `1.5.x` when `1.5.0` releases after `1.4.2`. An upper bound that excludes `new`
+/// moves to the next boundary above it: `<1.5` becomes `<1.6`, so `[1.4,1.5)` becomes
+/// `[1.5,1.6)` and `>=1.0.0 <1.5.0` becomes `>=1.0.0 <1.6.0`. Versions with a pre-release or
+/// build stay as they are.
+#[must_use]
+pub fn shift_requirement(requirement: &str, old: &str, new: &str) -> Option<String> {
+    let parse = |version: &str| {
+        Version::parse(version)
+            .ok()
+            .map(|version| [version.major, version.minor, version.patch])
+    };
+    let old = parse(old)?;
+    let new = parse(new)?;
+    let mut shifted = requirement.to_string();
+    let mut moved = false;
+    for literal in literals(requirement).iter().rev() {
+        if literal.suffixed || literal.parts.len() > 3 {
+            continue;
+        }
+        let replacement = match role(requirement, &literal.range) {
+            Role::Line | Role::Lower => literal
+                .line_precision(&old)
+                .map(|precision| literal.at(&new, precision)),
+            Role::Upper { inclusive } => {
+                let precision = literal.precision();
+                // an inclusive bound includes its whole line, as `<=1.4` does `1.4.9`
+                let excludes = if inclusive {
+                    new.get(..precision) > literal.parts.get(..precision)
+                } else {
+                    let bound =
+                        (0..3).map(|index| literal.parts.get(index).copied().unwrap_or_default());
+                    new.iter().copied().cmp(bound) != Ordering::Less
+                };
+                excludes.then(|| {
+                    let mut boundary = literal.at(&new, precision);
+                    if !inclusive && let Some(last) = boundary.get_mut(precision.saturating_sub(1))
+                    {
+                        *last = last.saturating_add(1);
+                    }
+                    boundary
+                })
+            }
+        };
+        let Some(replacement) = replacement else {
+            continue;
+        };
+        let replacement = replacement
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(".");
+        if shifted.get(literal.range.clone()) != Some(replacement.as_str()) {
+            shifted.replace_range(literal.range.clone(), &replacement);
+            moved = true;
+        }
+    }
+    moved.then_some(shifted)
 }
 
 #[cfg(test)]
@@ -355,10 +696,18 @@ mod tests {
             ("latest.release", "3.0.0", true),
             ("[1.14,1.15)", "1.14.9", true),
             ("[1.14,1.15)", "1.15.0", false),
-            ("[1.14,1.15]", "1.15.0", true),
-            ("]1.14,1.15[", "1.14.0", false),
+            // `1.15` comes before `1.15.0`
+            ("[1.14,1.15]", "1.15.0", false),
+            ("[1.14,1.15.0]", "1.15.0", true),
+            // `1.14` comes before `1.14.0`
+            ("]1.14,1.15[", "1.14.0", true),
+            ("]1.14.0,1.15[", "1.14.0", false),
             ("(1.14,)", "9.0.0", true),
-            ("(,1.15]", "1.15.0", true),
+            ("(,1.15]", "1.15.0", false),
+            ("(,1.15]", "1.14.9", true),
+            // an exclusive upper bound excludes the versions that start with it
+            ("[1.0,2.0)", "2.0.0-rc1", false),
+            ("[1.0,2.0)", "1.9.9", true),
             ("[1.14.0]", "1.14.0", true),
             ("[1.14.0]", "1.14.1", false),
             // `!!` is strict
@@ -377,7 +726,7 @@ mod tests {
         }
         for (spec, version, accepted) in [
             ("1.14.0", "1.14.0", true),
-            ("1.14", "1.14.0", true),
+            ("1.14", "1.14.0", false),
             ("1.14.0", "1.14.1", false),
             ("[1.14,1.15)", "1.14.1", true),
             ("1.14.+", "1.15.0", false),
@@ -390,6 +739,74 @@ mod tests {
         }
         for spec in ["$version", "[a,b)", ""] {
             assert_eq!(gradle_accepts(spec, "1.0.0"), None, "{spec:?}");
+        }
+    }
+
+    #[test]
+    fn gradle_versions_use_gradle_ordering() {
+        for (lower, higher) in [
+            ("1.1", "1.2"),
+            ("1.1", "1.1.0"),
+            ("1.1.a", "1.1"),
+            ("1.a", "1.1"),
+            ("1.0-dev", "1.0-ALPHA"),
+            ("1.0-ALPHA", "1.0-alpha"),
+            ("1.0-alpha", "1.0-rc"),
+            ("1.0-zeta", "1.0-rc"),
+            ("1.0-rc", "1.0-snapshot"),
+            ("1.0-final", "1.0-ga"),
+            ("1.0-release", "1.0-sp"),
+            ("1.0.0-rc1", "1.0.0"),
+            ("1.9", "1.10"),
+        ] {
+            assert_eq!(
+                gradle_compare(lower, higher),
+                Some(Ordering::Less),
+                "{lower} < {higher}"
+            );
+            assert_eq!(
+                gradle_compare(higher, lower),
+                Some(Ordering::Greater),
+                "{higher} > {lower}"
+            );
+        }
+        assert_eq!(gradle_compare("1.0-RC-1", "1.0.rc.1"), Some(Ordering::Less));
+        assert_eq!(gradle_compare("1a1", "1.a.1"), Some(Ordering::Equal));
+    }
+
+    #[test]
+    fn requirements_shift_by_role_and_precision() {
+        for (requirement, old, new, shifted) in [
+            ("~1.4", "1.4.2", "1.5.0", Some("~1.5")),
+            ("^0.4.0", "0.4.2", "0.5.0", Some("^0.5.0")),
+            ("^1", "1.4.0", "2.0.0", Some("^2")),
+            // trailing zeros of a line count as long as the old version has them
+            ("~1.0.0", "1.0.2", "1.1.0", Some("~1.1.0")),
+            ("~1.0", "1.0.2", "1.1.0", Some("~1.1")),
+            ("^0.0", "0.0.5", "0.1.0", Some("^0.1")),
+            ("^1.0.0", "1.4.3", "2.0.0", Some("^2.0.0")),
+            ("~1.4.0", "1.4.3", "1.5.0", Some("~1.5.0")),
+            // moving a lower bound to the old line would lower it
+            (">=1.2.0 <1.5", "1.4.3", "1.5.0", Some(">=1.2.0 <1.6")),
+            ("1.4.x || 2.x", "1.4.0", "1.5.0", Some("1.5.x || 2.x")),
+            ("v1.4.x", "1.4.0", "1.5.0", Some("v1.5.x")),
+            ("<=1.4", "1.4.0", "1.5.0", Some("<=1.5")),
+            ("<1.4.1", "1.4.0", "1.4.1", Some("<1.4.2")),
+            (">=1.4.0 <2.0.0", "1.4.0", "2.0.0", Some(">=2.0.0 <3.0.0")),
+            ("1.4.0 - 1.4.9", "1.4.0", "1.5.0", Some("1.5.0 - 1.5.0")),
+            ("[1.4,1.5]", "1.4.0", "1.6.0", Some("[1.6,1.6]")),
+            ("]1.4,1.5[", "1.4.0", "1.5.0", Some("]1.5,1.6[")),
+            // a pre-release stays as it is
+            ("=1.4.0-beta.1", "1.4.0", "1.5.0", None),
+            // nothing names the old line or excludes the new version
+            ("^2.0.0", "1.4.0", "1.5.0", None),
+            (">=1.0", "1.4.0", "1.5.0", None),
+        ] {
+            assert_eq!(
+                shift_requirement(requirement, old, new).as_deref(),
+                shifted,
+                "{requirement} for {old} -> {new}"
+            );
         }
     }
 }

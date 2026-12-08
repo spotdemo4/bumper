@@ -1000,6 +1000,7 @@ mod tests {
             ]),
             named_bumps: BTreeMap::new(),
             dependency_files: BTreeMap::new(),
+            rejected_requirements: Vec::new(),
             go_files: BTreeMap::new(),
             go_module_paths: Vec::new(),
             current_versions: BTreeMap::new(),

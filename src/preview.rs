@@ -213,6 +213,19 @@ pub fn render_bump_preview(plan: &ReleasePlan, preview: &BumpPreview, color: boo
     );
     output.push('\n');
     renderer.render_node_contents(&root, "", Path::new(""), &mut output);
+    for rejected in &plan.rejected_requirements {
+        let version = plan
+            .releases
+            .get(&rejected.producer)
+            .map_or("its new version", |release| release.new_version.as_str());
+        let _ = writeln!(
+            output,
+            "warning: {} requires {} {}, which doesn't accept {version}, and bumper can't update it",
+            rejected.manifest.display(),
+            rejected.name,
+            rejected.requirement,
+        );
+    }
     output
 }
 
@@ -504,6 +517,7 @@ mod tests {
             go_module_paths: Vec::new(),
             current_versions: BTreeMap::new(),
             package_releases: BTreeMap::new(),
+            rejected_requirements: Vec::new(),
         };
         let preview = BumpPreview {
             files: BTreeMap::from([
@@ -574,6 +588,7 @@ mod tests {
             go_module_paths: Vec::new(),
             current_versions: BTreeMap::new(),
             package_releases: BTreeMap::new(),
+            rejected_requirements: Vec::new(),
         };
 
         let uncolored = render_bump_preview(&plan, &BumpPreview::default(), false);

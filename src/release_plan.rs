@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use bumper::bump::{
     ChangedDependency, DependencyBumps, DependencyUpdate, Ecosystem, PackageName, VersionBump,
-    package_name_for_file, preview_dependency_update,
+    package_name_for_file, preview_dependency_update, rejected_requirements,
 };
 use bumper::go::{
     ModuleUpdate, PathMajor, is_buf_template, is_proto, local_replacements, read_module_path,
@@ -83,6 +83,19 @@ pub struct DependencyFilePlan {
     pub dependencies: BTreeMap<PathBuf, BTreeSet<String>>,
 }
 
+/// A requirement on a releasing package that no longer accepts its new version and that bumper
+/// can't update, such as `[1.4.0]` for `1.5.0`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RejectedRequirement {
+    /// The repository-relative file with the requirement.
+    pub manifest: PathBuf,
+    /// The releasing package that the requirement names.
+    pub producer: PathBuf,
+    /// The name of the package in the file.
+    pub name: String,
+    pub requirement: String,
+}
+
 /// A go.mod, .go, .proto or buf template file whose references to releasing Go modules change.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GoFilePlan {
@@ -109,6 +122,7 @@ pub struct ReleasePlan {
     pub current_versions: BTreeMap<PathBuf, String>,
     /// Whether each package releases, by its absolute, canonical directory.
     pub package_releases: BTreeMap<PathBuf, bool>,
+    pub rejected_requirements: Vec<RejectedRequirement>,
 }
 
 impl ReleasePlan {
@@ -250,6 +264,7 @@ pub fn build_release_plan(mut input: PlanInput<'_>) -> AppResult<ReleasePlan> {
         go_files,
     } = propagate_dependencies(&input, &go, &gradle, &mut states, &deepest_first, &parents)?;
     drop_group_propagation(&mut states, input.groups);
+    let rejected_requirements = find_rejected_requirements(&input, &states)?;
 
     let releases = materialize_releases(&states)?;
     let skipped_packages = states
@@ -281,7 +296,58 @@ pub fn build_release_plan(mut input: PlanInput<'_>) -> AppResult<ReleasePlan> {
         go_module_paths: go.module_paths(),
         current_versions,
         package_releases,
+        rejected_requirements,
     })
+}
+
+/// The requirements in the tracked files on the releasing packages that no longer accept their
+/// new versions and that can't be updated, outside the packages they name.
+fn find_rejected_requirements(
+    input: &PlanInput<'_>,
+    states: &BTreeMap<PathBuf, PackageState>,
+) -> AppResult<Vec<RejectedRequirement>> {
+    let named_bumps = named_package_bumps(states)?;
+    if named_bumps.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bumps = DependencyBumps {
+        named: version_bumps(&named_bumps),
+        local: BTreeMap::new(),
+        package_releases: Some(package_releases(input.known_packages, states)),
+    };
+    let mut rejected = Vec::new();
+    for file in input.tracked_files {
+        let requirements = match rejected_requirements(file, &bumps) {
+            Ok(requirements) => requirements,
+            Err(error) => {
+                eprintln!("warning: {error}");
+                continue;
+            }
+        };
+        if requirements.is_empty() {
+            continue;
+        }
+        let owner = resolve_known_package_owner(input.repo_root, file, input.known_packages)?;
+        let manifest = repository_relative(input.repo_root, file)?;
+        for (name, texts) in requirements {
+            let Some(producer) = named_bumps.get(&name) else {
+                continue;
+            };
+            if producer.package_path == owner.path {
+                continue;
+            }
+            for requirement in texts {
+                rejected.push(RejectedRequirement {
+                    manifest: manifest.clone(),
+                    producer: producer.package_path.clone(),
+                    name: name.name.clone(),
+                    requirement,
+                });
+            }
+        }
+    }
+    rejected.sort();
+    Ok(rejected)
 }
 
 /// Builds a package's release state. Unversioned packages never release, so their commits
@@ -1470,6 +1536,7 @@ mod tests {
                 .map(|(path, version)| (PathBuf::from(path), version.to_string()))
                 .collect(),
             package_releases: BTreeMap::new(),
+            rejected_requirements: Vec::new(),
         }
     }
 

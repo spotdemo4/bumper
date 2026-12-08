@@ -1630,6 +1630,90 @@ fn gradle_coordinates_follow_included_builds_requirements_and_lockfiles() {
 }
 
 #[test]
+fn rejecting_ranges_shift_to_the_new_version_or_warn() {
+    let manifest = |name: &str, version: &str, range: &str| {
+        format!(
+            "{{\n  \"name\": \"{name}\",\n  \"version\": \"{version}\",\n  \"dependencies\": {{\n    \"library\": \"{range}\"\n  }}\n}}\n"
+        )
+    };
+    let tilde = manifest("tilde", "2.0.0", "~1.4");
+    let window = manifest("window", "3.0.0", ">=1.4.0 <1.5");
+    let stale = manifest("stale", "4.0.0", "1.3.0");
+    let (local, _remote, repo) = files_fixture(
+        "rejecting-ranges",
+        &[
+            (
+                "package.json",
+                "{\n  \"name\": \"root\",\n  \"version\": \"1.0.0\"\n}\n",
+            ),
+            (
+                "packages/library/package.json",
+                "{\n  \"name\": \"library\",\n  \"version\": \"1.4.2\"\n}\n",
+            ),
+            ("packages/tilde/package.json", &tilde),
+            ("packages/window/package.json", &window),
+            ("packages/stale/package.json", &stale),
+        ],
+    );
+    let baseline = commit_all(&repo, "chore: initialize packages");
+    for name in [
+        "v1.0.0",
+        "packages/library/v1.4.2",
+        "packages/tilde/v2.0.0",
+        "packages/window/v3.0.0",
+        "packages/stale/v4.0.0",
+    ] {
+        tag(&repo, name, baseline);
+    }
+    fs::write(local.path().join("packages/library/README.md"), "library\n")
+        .expect("write library readme");
+    commit_all(&repo, "feat: add library readme");
+
+    let output = run_bumper(&local);
+
+    assert!(
+        output.status.success(),
+        "bumper failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    repo.revparse_single("refs/tags/packages/library/v1.5.0")
+        .expect("find library tag");
+    // a range that no longer accepts the new version shifts to its line
+    repo.revparse_single("refs/tags/packages/tilde/v2.0.1")
+        .expect("find tilde tag");
+    assert_eq!(
+        fs::read_to_string(local.path().join("packages/tilde/package.json"))
+            .expect("read tilde manifest"),
+        manifest("tilde", "2.0.1", "~1.5")
+    );
+    repo.revparse_single("refs/tags/packages/window/v3.0.1")
+        .expect("find window tag");
+    assert_eq!(
+        fs::read_to_string(local.path().join("packages/window/package.json"))
+            .expect("read window manifest"),
+        manifest("window", "3.0.1", ">=1.5.0 <1.6")
+    );
+    // a requirement that can't be updated stays, with a warning
+    assert!(
+        stdout.contains(
+            "warning: packages/stale/package.json requires library 1.3.0, which doesn't accept 1.5.0, and bumper can't update it"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        repo.revparse_single("refs/tags/packages/stale/v4.0.1")
+            .is_err()
+    );
+    assert_eq!(
+        fs::read_to_string(local.path().join("packages/stale/package.json"))
+            .expect("read stale manifest"),
+        stale
+    );
+}
+
+#[test]
 fn npm_dependents_only_release_when_their_range_rejects_the_new_version() {
     let library = |range: &str| format!(",\n  \"dependencies\": {{\"library\": \"{range}\"}}");
     let manifest = |name: &str, version: &str, dependencies: &str| {

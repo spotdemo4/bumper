@@ -13,6 +13,7 @@ use crate::erlang::{app_src_version_range, is_app_src_name};
 use crate::gradle::{self, VersionKind, catalog_module, module_coordinates};
 use crate::requirement::{
     cargo_accepts, gradle_accepts, gradle_strictly_accepts, is_npm_local, npm_accepts,
+    shift_requirement,
 };
 
 type AppResult<T> = Result<T, String>;
@@ -199,6 +200,9 @@ pub enum DependencyUpdate {
 struct DependencyTransform {
     content: String,
     dependencies: ChangedDependencies,
+    /// The requirements on bumped packages that no longer accept their new versions and that
+    /// can't be updated, by the name of the package they require.
+    rejected: BTreeMap<String, BTreeSet<String>>,
 }
 
 fn named_dependencies(
@@ -218,37 +222,83 @@ struct RequirementChange {
     releases: bool,
 }
 
-/// How `requirement` changes for `bump`, when it names the old version as a whole version:
-/// `1.4.0` names neither `11.4.0` nor `1.4.0.1`.
-///
-/// A requirement that no longer accepts the new version, by `accepts`, or that `accepts` can't
-/// read, always changes, and releases its owner. One that still accepts it only rises to the
-/// new version when `raise`, because its package releases anyway and may rely on what the new
-/// version adds.
+/// How a requirement on a bumped package changes.
+enum RequirementUpdate {
+    Changed(RequirementChange),
+    /// The requirement no longer accepts the new version, and can't be updated to.
+    Rejected,
+    Unchanged,
+}
+
+/// How `requirement` changes for `bump`, like [`requirement_update`], when it changes.
 fn requirement_change(
     requirement: &str,
     bump: &VersionBump,
     accepts: fn(&str, &str) -> Option<bool>,
     raise: bool,
 ) -> Option<RequirementChange> {
+    match requirement_update(requirement, bump, accepts, raise) {
+        RequirementUpdate::Changed(change) => Some(change),
+        RequirementUpdate::Rejected | RequirementUpdate::Unchanged => None,
+    }
+}
+
+/// How `requirement` changes for `bump`, read with `accepts`.
+///
+/// A requirement that no longer accepts the new version, or that `accepts` can't read, changes
+/// and releases its owner. Its whole-version occurrences of the old version (`1.4.0` names
+/// neither `11.4.0` nor `1.4.0.1`) become the new version, unless that still doesn't accept
+/// the new version. Otherwise it shifts to accept the new version by
+/// [`shift_requirement`], so `~1.4` becomes `~1.5` and `[1.4,1.5)` becomes `[1.5,1.6)`. One
+/// that can't be updated either way is rejected.
+///
+/// A requirement that still accepts the new version only rises to it, where it names the old
+/// version, when `raise`, because its package releases anyway and may rely on what the new
+/// version adds.
+fn requirement_update(
+    requirement: &str,
+    bump: &VersionBump,
+    accepts: fn(&str, &str) -> Option<bool>,
+    raise: bool,
+) -> RequirementUpdate {
     if bump.old_version == bump.new_version {
-        return None;
+        return RequirementUpdate::Unchanged;
     }
     let occurrences = version_occurrences(requirement, &bump.old_version);
-    if occurrences.is_empty() {
-        return None;
-    }
-    let releases = accepts(requirement, &bump.new_version) != Some(true);
-    (releases || raise).then(|| {
-        let mut changed = requirement.to_string();
+    let replaced = (!occurrences.is_empty()).then(|| {
+        let mut replaced = requirement.to_string();
         for range in occurrences.into_iter().rev() {
-            changed.replace_range(range, &bump.new_version);
+            replaced.replace_range(range, &bump.new_version);
         }
-        RequirementChange {
-            requirement: changed,
+        replaced
+    });
+    let changed = |requirement: String, releases: bool| {
+        RequirementUpdate::Changed(RequirementChange {
+            requirement,
             releases,
-        }
-    })
+        })
+    };
+    let accepted = accepts(requirement, &bump.new_version);
+    if accepted == Some(true) {
+        return match replaced {
+            Some(replaced) if raise => changed(replaced, false),
+            _ => RequirementUpdate::Unchanged,
+        };
+    }
+    if let Some(replaced) =
+        replaced.filter(|replaced| accepts(replaced, &bump.new_version) != Some(false))
+    {
+        return changed(replaced, true);
+    }
+    if accepted.is_none() {
+        return RequirementUpdate::Unchanged;
+    }
+    match shift_requirement(requirement, &bump.old_version, &bump.new_version)
+        .filter(|shifted| accepts(shifted, &bump.new_version) == Some(true))
+    {
+        Some(shifted) => changed(shifted, true),
+        None => RequirementUpdate::Rejected,
+    }
 }
 
 /// The byte ranges where `version` occurs in `text` as a whole version, without a digit or a
@@ -447,16 +497,64 @@ pub fn apply_dependency_update(
     evaluate_dependency_update(file, bumps, true)
 }
 
+/// The requirements in `file` on bumped packages that no longer accept their new versions and
+/// that can't be updated to, such as `[1.4.0]` for `1.5.0`, by the package they require.
+///
+/// # Errors
+///
+/// Fails when the file can't be read.
+pub fn rejected_requirements(
+    file: &Path,
+    bumps: &DependencyBumps,
+) -> AppResult<BTreeMap<PackageName, BTreeSet<String>>> {
+    let Some(ecosystem) = DependencyFormat::for_file(file).and_then(DependencyFormat::ecosystem)
+    else {
+        return Ok(BTreeMap::new());
+    };
+    let Some((_, transformed)) = transform_dependency_file(file, bumps)? else {
+        return Ok(BTreeMap::new());
+    };
+    Ok(transformed
+        .rejected
+        .into_iter()
+        .map(|(name, requirements)| (PackageName::new(ecosystem, name), requirements))
+        .collect())
+}
+
 fn evaluate_dependency_update(
     file: &Path,
     bumps: &DependencyBumps,
     write: bool,
 ) -> AppResult<DependencyUpdate> {
-    let Some(format) = DependencyFormat::for_file(file) else {
+    if DependencyFormat::for_file(file).is_none() {
         return Ok(DependencyUpdate::Unhandled);
+    }
+    let Some((source, transformed)) = transform_dependency_file(file, bumps)? else {
+        return Ok(DependencyUpdate::Unchanged);
+    };
+    // a transform can find rejected requirements without changing anything
+    if transformed.content == source {
+        return Ok(DependencyUpdate::Unchanged);
+    }
+
+    if write {
+        fs::write(file, transformed.content)
+            .map_err(|e| format!("failed to write '{}': {e}", file.display()))?;
+    }
+    Ok(DependencyUpdate::Changed(transformed.dependencies))
+}
+
+/// The source of `file` and how its dependencies on bumped packages change, or `None` when
+/// they don't and none is rejected.
+fn transform_dependency_file(
+    file: &Path,
+    bumps: &DependencyBumps,
+) -> AppResult<Option<(String, DependencyTransform)>> {
+    let Some(format) = DependencyFormat::for_file(file) else {
+        return Ok(None);
     };
     if bumps.is_empty() {
-        return Ok(DependencyUpdate::Unchanged);
+        return Ok(None);
     }
 
     let source = fs::read_to_string(file)
@@ -508,15 +606,7 @@ fn evaluate_dependency_update(
         }
         DependencyFormat::GradleLock => transform_gradle_lock_dependencies(&source, &bumped),
     };
-    let Some(transformed) = transformed else {
-        return Ok(DependencyUpdate::Unchanged);
-    };
-
-    if write {
-        fs::write(file, transformed.content)
-            .map_err(|e| format!("failed to write '{}': {e}", file.display()))?;
-    }
-    Ok(DependencyUpdate::Changed(transformed.dependencies))
+    Ok(transformed.map(|transformed| (source, transformed)))
 }
 
 /// The bumps of `bumped`, whose names are in the ecosystem of `file`.
@@ -581,12 +671,12 @@ fn write_dependency_update<S: BuildHasher>(
     ))
 }
 
-/// Second-pass bump: for a `package.json` file, update any `dependencies`,
-/// `devDependencies`, `peerDependencies`, `optionalDependencies`,
-/// `bundledDependencies`, `bundleDependencies`, `overrides`, or
-/// `resolutions` entries whose version string contains `old_version`
-/// for a package name that was bumped in the first pass, including ranges that
-/// still accept the new version.
+/// Second-pass bump: for a `package.json` file, update the string values under the name of a
+/// package that was bumped in the first pass, such as its `dependencies`,
+/// `devDependencies`, `peerDependencies`, `optionalDependencies`, `overrides` or
+/// `resolutions` entries, as `requirement_update` decides: a range that no longer accepts
+/// the new version is rewritten or shifted to accept it, and one that still accepts it rises
+/// to it where it names the old version.
 ///
 /// Preserves original formatting by operating on raw text with regexes
 /// rather than re-serializing JSON.
@@ -608,8 +698,8 @@ fn transform_package_json_dependencies(
     bumped: &BTreeMap<String, VersionBump>,
     raise: bool,
 ) -> Option<DependencyTransform> {
-    // Parse to determine which dependency names actually appear in
-    // dependency sections and whose version contains the old string.
+    // Parse to determine which bumped package names have string values, which
+    // `requirement_update` then reads as ranges.
     let value: Value = match serde_json::from_str(source) {
         Ok(v) => v,
         Err(_) => return None,
@@ -628,6 +718,7 @@ fn transform_package_json_dependencies(
     let mut content = source.to_string();
     let mut releasing = BTreeSet::new();
     let mut others = BTreeSet::new();
+    let mut rejected = BTreeMap::<String, BTreeSet<String>>::new();
 
     for pkg_name in to_update {
         let Some(bump) = bumped.get(&pkg_name) else {
@@ -644,8 +735,8 @@ fn transform_package_json_dependencies(
             .replace_all(&content, |caps: &regex::Captures| {
                 let prefix = &caps[1];
                 let suffix = &caps[3];
-                match requirement_change(&caps[2], bump, npm_accepts, raise) {
-                    Some(change) => {
+                match requirement_update(&caps[2], bump, npm_accepts, raise) {
+                    RequirementUpdate::Changed(change) => {
                         if change.releases {
                             releasing.insert(pkg_name.clone());
                         } else {
@@ -653,19 +744,27 @@ fn transform_package_json_dependencies(
                         }
                         format!("{prefix}{}{suffix}", change.requirement)
                     }
-                    None => caps[0].to_string(),
+                    RequirementUpdate::Rejected => {
+                        rejected
+                            .entry(pkg_name.clone())
+                            .or_default()
+                            .insert(caps[2].to_string());
+                        caps[0].to_string()
+                    }
+                    RequirementUpdate::Unchanged => caps[0].to_string(),
                 }
             })
             .into_owned();
     }
 
-    if content == source {
+    if content == source && rejected.is_empty() {
         return None;
     }
 
     Some(DependencyTransform {
         content,
         dependencies: ChangedDependencies::named(Ecosystem::Npm, releasing, others),
+        rejected,
     })
 }
 
@@ -677,10 +776,7 @@ fn collect_json_dependency_names(
     match value {
         Value::Object(map) => {
             for (key, value) in map {
-                if let Some(bump) = bumped.get(key)
-                    && let Value::String(version) = value
-                    && version.contains(&bump.old_version)
-                {
+                if bumped.contains_key(key) && value.is_string() {
                     names.insert(key.clone());
                 }
                 collect_json_dependency_names(value, bumped, names);
@@ -815,6 +911,7 @@ fn transform_package_lock_dependencies(
     Some(DependencyTransform {
         content,
         dependencies: ChangedDependencies::split(Ecosystem::Npm, changed_names, &local_names),
+        rejected: BTreeMap::new(),
     })
 }
 
@@ -1070,10 +1167,11 @@ fn transform_cargo_toml_dependencies(
         raise,
         releasing: BTreeSet::new(),
         others: BTreeSet::new(),
+        rejected: BTreeMap::new(),
     };
     changes.visit(doc.as_table_mut());
 
-    if changes.releasing.is_empty() && changes.others.is_empty() {
+    if changes.releasing.is_empty() && changes.others.is_empty() && changes.rejected.is_empty() {
         return None;
     }
 
@@ -1084,6 +1182,7 @@ fn transform_cargo_toml_dependencies(
             changes.releasing,
             changes.others,
         ),
+        rejected: changes.rejected,
     })
 }
 
@@ -1092,6 +1191,7 @@ struct CargoTomlChanges<'a> {
     raise: bool,
     releasing: BTreeSet<String>,
     others: BTreeSet<String>,
+    rejected: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl CargoTomlChanges<'_> {
@@ -1128,10 +1228,19 @@ impl CargoTomlChanges<'_> {
         let Some(bump) = self.bumped.get(name) else {
             return;
         };
-        let Some(change) = version.as_str().and_then(|requirement| {
-            requirement_change(requirement, bump, cargo_accepts, self.raise)
-        }) else {
+        let Some(requirement) = version.as_str() else {
             return;
+        };
+        let change = match requirement_update(requirement, bump, cargo_accepts, self.raise) {
+            RequirementUpdate::Changed(change) => change,
+            RequirementUpdate::Rejected => {
+                self.rejected
+                    .entry(name.to_string())
+                    .or_default()
+                    .insert(requirement.to_string());
+                return;
+            }
+            RequirementUpdate::Unchanged => return,
         };
         let decor = version.decor().clone();
         *version = toml_edit::Value::from(change.requirement);
@@ -1320,6 +1429,7 @@ fn transform_cargo_lock_dependencies(
     Some(DependencyTransform {
         content,
         dependencies: ChangedDependencies::split(Ecosystem::Cargo, changed_names, &releasing_names),
+        rejected: BTreeMap::new(),
     })
 }
 
@@ -1448,6 +1558,7 @@ fn transform_gleam_manifest_dependencies(
     Some(DependencyTransform {
         content: doc.to_string(),
         dependencies: ChangedDependencies { releasing, others },
+        rejected: BTreeMap::new(),
     })
 }
 
@@ -1475,17 +1586,26 @@ fn transform_gradle_build_dependencies(
     let mut edits = Vec::new();
     let mut releasing = BTreeSet::new();
     let mut others = BTreeSet::new();
+    let mut rejected = BTreeMap::<String, BTreeSet<String>>::new();
     for requirement in gradle::requirements(source) {
         let Some(bump) = bumped.get(&requirement.module) else {
             continue;
         };
-        let Some(change) = requirement_change(
+        let change = match requirement_update(
             &requirement.version,
             bump,
             gradle_accepts_for(requirement.kind),
             raise,
-        ) else {
-            continue;
+        ) {
+            RequirementUpdate::Changed(change) => change,
+            RequirementUpdate::Rejected => {
+                rejected
+                    .entry(requirement.module)
+                    .or_default()
+                    .insert(requirement.version);
+                continue;
+            }
+            RequirementUpdate::Unchanged => continue,
         };
         if change.releases && requirement.shipped {
             releasing.insert(requirement.module);
@@ -1494,7 +1614,7 @@ fn transform_gradle_build_dependencies(
         }
         edits.push((requirement.range, change.requirement));
     }
-    if edits.is_empty() {
+    if edits.is_empty() && rejected.is_empty() {
         return None;
     }
     edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
@@ -1507,6 +1627,7 @@ fn transform_gradle_build_dependencies(
     Some(DependencyTransform {
         content,
         dependencies: ChangedDependencies::named(Ecosystem::Gradle, releasing, others),
+        rejected,
     })
 }
 
@@ -1516,6 +1637,8 @@ fn transform_gradle_build_dependencies(
 struct CatalogChanges {
     releasing: BTreeSet<String>,
     others: BTreeSet<String>,
+    /// The versions that no longer accept the new version and can't be updated, by module.
+    rejected: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl CatalogChanges {
@@ -1531,9 +1654,16 @@ impl CatalogChanges {
         let Some(version) = item.as_str() else {
             return;
         };
-        let Some(change) = requirement_change(version, bump, gradle_accepts_for(kind), raise)
-        else {
-            return;
+        let change = match requirement_update(version, bump, gradle_accepts_for(kind), raise) {
+            RequirementUpdate::Changed(change) => change,
+            RequirementUpdate::Rejected => {
+                self.rejected
+                    .entry(module.to_string())
+                    .or_default()
+                    .insert(version.to_string());
+                return;
+            }
+            RequirementUpdate::Unchanged => return,
         };
         set_toml_string(item, &change.requirement);
         if change.releases {
@@ -1616,8 +1746,17 @@ fn transform_gradle_catalog_dependencies(
                 let Some(version) = notation.get(range.clone()) else {
                     continue;
                 };
-                let Some(change) = requirement_change(version, bump, gradle_accepts, raise) else {
-                    continue;
+                let change = match requirement_update(version, bump, gradle_accepts, raise) {
+                    RequirementUpdate::Changed(change) => change,
+                    RequirementUpdate::Rejected => {
+                        changes
+                            .rejected
+                            .entry(module.clone())
+                            .or_default()
+                            .insert(version.to_string());
+                        continue;
+                    }
+                    RequirementUpdate::Unchanged => continue,
                 };
                 let mut updated = notation.to_string();
                 updated.replace_range(range, &change.requirement);
@@ -1653,7 +1792,7 @@ fn transform_gradle_catalog_dependencies(
     }
     change_shared_catalog_versions(&mut doc, references, bumped, raise, &mut changes);
 
-    if changes.releasing.is_empty() && changes.others.is_empty() {
+    if changes.releasing.is_empty() && changes.others.is_empty() && changes.rejected.is_empty() {
         return None;
     }
     Some(DependencyTransform {
@@ -1663,6 +1802,7 @@ fn transform_gradle_catalog_dependencies(
             changes.releasing,
             changes.others,
         ),
+        rejected: changes.rejected,
     })
 }
 
@@ -1713,6 +1853,15 @@ fn change_shared_catalog_versions(
             };
             let mut shared = CatalogChanges::default();
             shared.change_version(version, &key, bump, raise);
+            for requirement in shared.rejected.into_values().flatten() {
+                for module in &modules {
+                    changes
+                        .rejected
+                        .entry(module.clone())
+                        .or_default()
+                        .insert(requirement.clone());
+                }
+            }
             let releases = !shared.releasing.is_empty();
             if releases || !shared.others.is_empty() {
                 let target = if releases {
@@ -1752,6 +1901,7 @@ fn transform_gradle_lock_dependencies(
     Some(DependencyTransform {
         content,
         dependencies: ChangedDependencies::named(Ecosystem::Gradle, BTreeSet::new(), changed),
+        rejected: BTreeMap::new(),
     })
 }
 
@@ -3974,9 +4124,9 @@ mod tests {
                 )
                 .replace("core:1.14.1!!", "core:1.15.0!!")
                 .replace("prefer = \"1.14.1\"", "prefer = \"1.15.0\"")
+                // the range no longer accepts the new version, so it shifts
+                .replace("[1.14,1.15)", "[1.15,1.16)")
         );
-        // the range doesn't name the old version, so it stays
-        assert!(transformed.content.contains("[1.14,1.15)"));
         assert_eq!(
             transformed.dependencies,
             ChangedDependencies {
@@ -4000,36 +4150,125 @@ mod tests {
             old_version: old_version.to_string(),
             new_version: new_version.to_string(),
         };
-        let change = |requirement: &str, bump: &VersionBump| {
-            requirement_change(requirement, bump, |_, _| Some(false), false)
+        let cargo = |requirement: &str, bump: &VersionBump| {
+            requirement_change(requirement, bump, cargo_accepts, true)
+                .map(|change| change.requirement)
+        };
+        let npm = |requirement: &str, bump: &VersionBump| {
+            requirement_change(requirement, bump, npm_accepts, true)
                 .map(|change| change.requirement)
         };
         let minor = bump("1.4.0", "1.5.0");
-        assert_eq!(change("=1.4.0", &minor).as_deref(), Some("=1.5.0"));
+        assert_eq!(cargo("=1.4.0", &minor).as_deref(), Some("=1.5.0"));
+        assert_eq!(cargo(">=1.4.0, <2", &minor).as_deref(), Some(">=1.5.0, <2"));
         assert_eq!(
-            change(">=1.4.0, <2", &minor).as_deref(),
-            Some(">=1.5.0, <2")
-        );
-        assert_eq!(
-            change("1.4.0 - 1.4.0", &minor).as_deref(),
+            npm("1.4.0 - 1.4.0", &minor).as_deref(),
             Some("1.5.0 - 1.5.0")
         );
-        assert_eq!(
-            change("1.4.0-beta.2", &minor).as_deref(),
-            Some("1.5.0-beta.2")
-        );
+        // the new version wouldn't satisfy `1.5.0-beta.2` either
+        assert_eq!(npm("1.4.0-beta.2", &minor), None);
         for requirement in ["=11.4.0", "=1.4.0.1", "^21.4.0", "~1.4.01"] {
-            assert_eq!(change(requirement, &minor), None, "{requirement}");
+            assert_eq!(cargo(requirement, &minor), None, "{requirement}");
         }
         let prerelease = bump("1.4.0-beta.1", "1.4.0-beta.2");
-        assert_eq!(change("=1.4.0-beta.10", &prerelease), None);
+        assert_eq!(cargo("=1.4.0-beta.10", &prerelease), None);
+    }
+
+    #[test]
+    fn rejecting_requirements_shift_or_are_rejected() {
+        let bump = VersionBump {
+            old_version: "1.4.2".to_string(),
+            new_version: "1.5.0".to_string(),
+        };
+        let update =
+            |requirement: &str, accepts: fn(&str, &str) -> Option<bool>| match requirement_update(
+                requirement,
+                &bump,
+                accepts,
+                false,
+            ) {
+                RequirementUpdate::Changed(change) => {
+                    assert!(change.releases, "{requirement}");
+                    Some(change.requirement)
+                }
+                RequirementUpdate::Rejected => None,
+                RequirementUpdate::Unchanged => panic!("{requirement} is unchanged"),
+            };
+        let cargo: fn(&str, &str) -> Option<bool> = cargo_accepts;
+        for (requirement, accepts, shifted) in [
+            ("~1.4", cargo, "~1.5"),
+            ("=1.4", cargo_accepts, "=1.5"),
+            ("1.4.*", cargo_accepts, "1.5.*"),
+            ("~1.4.0", cargo_accepts, "~1.5.0"),
+            (">=1.2, <1.5", cargo_accepts, ">=1.2, <1.6"),
+            ("1.4.x", npm_accepts, "1.5.x"),
+            (">=1.4.0 <1.5", npm_accepts, ">=1.5.0 <1.6"),
+            (">=1.0.0 <1.5.0", npm_accepts, ">=1.0.0 <1.6.0"),
+            ("1.4 - 1.4", npm_accepts, "1.5 - 1.5"),
+            ("1.4.+", gradle_accepts, "1.5.+"),
+            ("[1.4,1.5)", gradle_accepts, "[1.5,1.6)"),
+            ("[1.0,1.5)", gradle_accepts, "[1.0,1.6)"),
+            ("(,1.5)", gradle_accepts, "(,1.6)"),
+            ("[1.4,1.5)!!1.4.2", gradle_accepts, "[1.5,1.6)!!1.5.0"),
+        ] {
+            assert_eq!(
+                update(requirement, accepts).as_deref(),
+                Some(shifted),
+                "{requirement}"
+            );
+        }
+        // Gradle's `1.4` never matches `1.4.0`, so there's no line to shift to
+        for requirement in ["1.4!!", "[1.3.0]", "=1.3.0"] {
+            let accepts = if requirement == "=1.3.0" {
+                cargo_accepts
+            } else {
+                gradle_accepts
+            };
+            assert_eq!(update(requirement, accepts), None, "{requirement}");
+        }
+    }
+
+    #[test]
+    fn package_json_values_that_are_not_ranges_stay() {
+        // a `bin` entry can share a bumped package's name
+        let bumped = version_bumps(&[("lib", "1.4.0", "1.5.0")]);
+        let package_json = "{\n  \"bin\": {\n    \"lib\": \"cli.js\"\n  },\n  \"scripts\": {\n    \"lib\": \"node ./bin/lib.js\"\n  }\n}\n";
+        assert!(transform_package_json_dependencies(package_json, &bumped, true).is_none());
+    }
+
+    #[test]
+    fn rejected_requirements_are_reported() {
+        let bumped = version_bumps(&[("lib", "1.4.0", "1.5.0")]);
+        let package_json = "{\n  \"dependencies\": {\n    \"lib\": \"1.3.0\"\n  }\n}\n";
+        let transformed =
+            transform_package_json_dependencies(package_json, &bumped, true).expect("rejected");
+        assert_eq!(transformed.content, package_json);
+        assert_eq!(
+            transformed.rejected,
+            BTreeMap::from([("lib".to_string(), BTreeSet::from(["1.3.0".to_string()]))])
+        );
+
+        let gradle = "dependencies {\n    api(\"com.example:lib:[1.3.0]\")\n}\n";
+        let bumped = version_bumps(&[("com.example:lib", "1.4.0", "1.5.0")]);
+        let transformed =
+            transform_gradle_build_dependencies(gradle, &bumped, true).expect("rejected");
+        assert_eq!(transformed.content, gradle);
+        assert_eq!(
+            transformed.rejected,
+            BTreeMap::from([(
+                "com.example:lib".to_string(),
+                BTreeSet::from(["[1.3.0]".to_string()])
+            )])
+        );
     }
 
     #[test]
     fn npm_and_cargo_requirements_only_match_whole_versions() {
         let bumped = version_bumps(&[("lib", "1.4.0", "1.5.0")]);
         let package_json = "{\n  \"dependencies\": {\n    \"lib\": \"11.4.0\"\n  }\n}\n";
-        assert!(transform_package_json_dependencies(package_json, &bumped, true).is_none());
+        let transformed =
+            transform_package_json_dependencies(package_json, &bumped, true).expect("rejected");
+        assert_eq!(transformed.content, package_json);
         let package_json = "{\n  \"dependencies\": {\n    \"lib\": \"1.4.0 || 11.4.0\"\n  }\n}\n";
         let transformed =
             transform_package_json_dependencies(package_json, &bumped, true).expect("transformed");
@@ -4040,7 +4279,9 @@ mod tests {
 
         let cargo_toml =
             "[package]\nname = \"app\"\nversion = \"2.0.0\"\n\n[dependencies]\nlib = \"=11.4.0\"\n";
-        assert!(transform_cargo_toml_dependencies(cargo_toml, &bumped, true).is_none());
+        let transformed =
+            transform_cargo_toml_dependencies(cargo_toml, &bumped, true).expect("rejected");
+        assert_eq!(transformed.content, cargo_toml);
         let cargo_toml = cargo_toml.replace("=11.4.0", "=1.4.0");
         let transformed =
             transform_cargo_toml_dependencies(&cargo_toml, &bumped, false).expect("transformed");
