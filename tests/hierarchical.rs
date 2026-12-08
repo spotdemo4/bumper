@@ -1313,6 +1313,78 @@ fn workspace_members_in_a_shared_cargo_lock_are_not_dependencies_of_the_root_cra
 }
 
 #[test]
+fn a_local_crate_does_not_change_a_crates_io_crate_of_the_same_name() {
+    let app_manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nlog = \"0.4\"\n";
+    let app_lock = concat!(
+        "version = 4\n",
+        "\n",
+        "[[package]]\n",
+        "name = \"app\"\n",
+        "version = \"0.1.0\"\n",
+        "dependencies = [\n",
+        " \"log\",\n",
+        "]\n",
+        "\n",
+        "[[package]]\n",
+        "name = \"log\"\n",
+        "version = \"0.4.35\"\n",
+        "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+        "checksum = \"abc123\"\n",
+    );
+    let (local, _remote, repo) = files_fixture(
+        "cargo-registry-namesake",
+        &[
+            (
+                "package.json",
+                "{\n  \"name\": \"root\",\n  \"version\": \"0.1.0\"\n}\n",
+            ),
+            (
+                "shim/Cargo.toml",
+                "[package]\nname = \"log\"\nversion = \"0.4.999\"\nedition = \"2021\"\npublish = false\n",
+            ),
+            ("app/Cargo.toml", app_manifest),
+            ("app/Cargo.lock", app_lock),
+        ],
+    );
+    let baseline = commit_all(&repo, "chore: initialize workspace");
+    for name in ["v0.1.0", "shim/v0.4.999", "app/v0.1.0"] {
+        tag(&repo, name, baseline);
+    }
+    fs::create_dir_all(local.path().join("shim/src")).expect("create shim/src");
+    fs::write(local.path().join("shim/src/lib.rs"), "pub fn f() {}\n").expect("write shim");
+    commit_all(&repo, "feat: change the shim");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_bumper"))
+        .current_dir(local.path())
+        .env_remove("BUMP_TYPE")
+        .env_remove("FIXED_VERSION")
+        .args(["--no-commit", "--no-tag", "--no-push", "--no-fixed-version"])
+        .output()
+        .expect("run bumper");
+
+    assert!(
+        output.status.success(),
+        "bumper failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let read = |path: &str| fs::read_to_string(local.path().join(path)).expect("read file");
+
+    assert!(
+        stdout.contains("shim (0.4.999 -> 0.5.0, minor)"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("app ("),
+        "app doesn't use the shim: {stdout}"
+    );
+    assert!(!stdout.contains("Cargo.lock"), "{stdout}");
+    assert_eq!(read("app/Cargo.toml"), app_manifest);
+    assert_eq!(read("app/Cargo.lock"), app_lock);
+}
+
+#[test]
 fn gleam_manifest_path_dependencies_release_the_dependent_package() {
     let local = TempDir::new("gleam-manifest-local");
     let remote = TempDir::new("gleam-manifest-remote");

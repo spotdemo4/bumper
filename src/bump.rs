@@ -412,11 +412,12 @@ fn evaluate_typed_change(
         "pyproject.toml" => bump_toml_path(file, &["project", "version"], new_version, write),
         "uv.lock" => {
             let name = read_toml_name(&file.with_file_name("pyproject.toml"), "project")?;
-            bump_package_in_lock(file, old_version, new_version, &name, write)
+            bump_package_in_lock(file, old_version, new_version, &name, false, write)
         }
         "Cargo.lock" => {
             let name = read_toml_name(&file.with_file_name("Cargo.toml"), "package")?;
-            bump_package_in_lock(file, old_version, new_version, &name, write)
+            // a crate from a registry or git may share the name
+            bump_package_in_lock(file, old_version, new_version, &name, true, write)
         }
         "build.zig.zon" => replace_line_value(file, ".version", new_version, write),
         "gleam.toml" => bump_toml_path(file, &["version"], new_version, write),
@@ -1138,7 +1139,7 @@ impl JsonScanner<'_> {
 
 /// Second-pass bump for `Cargo.toml`: update `dependencies`/`dev-dependencies`/
 /// `build-dependencies` (including `workspace.dependencies` and `target.<cfg>.dependencies`)
-/// entries whose `version` matches `old_version` for a bumped crate.
+/// entries with a `path` whose `version` matches `old_version` for a bumped crate.
 ///
 /// # Errors
 ///
@@ -1205,15 +1206,15 @@ impl CargoTomlChanges<'_> {
                     continue;
                 };
                 for (dep_name, dep_item) in dep_table.iter_mut() {
-                    // `dep = "0.0.1"`, `dep = { version = "0.0.1" }` or `[dependencies.dep]`
-                    let version = if dep_item.is_str() {
-                        dep_item.as_value_mut()
-                    } else {
-                        dep_item
-                            .as_table_like_mut()
-                            .and_then(|table| table.get_mut("version"))
-                            .and_then(toml_edit::Item::as_value_mut)
-                    };
+                    // Only `dep = { version = "0.0.1", path = "..." }` or `[dependencies.dep]`
+                    // with a `path` builds against a local crate. Without one, as in
+                    // `dep = "0.0.1"`, Cargo takes the crate from a registry or git, even when a
+                    // local crate has the same name, and `dep.workspace = true` has no version.
+                    let version = dep_item
+                        .as_table_like_mut()
+                        .filter(|table| table.contains_key("path"))
+                        .and_then(|table| table.get_mut("version"))
+                        .and_then(toml_edit::Item::as_value_mut);
                     if let Some(version) = version {
                         self.update(dep_name.get(), version);
                     }
@@ -1317,8 +1318,9 @@ fn visit_cargo_path_dependencies(
     }
 }
 
-/// Second-pass bump for `Cargo.lock`: update `dependencies` entries like
-/// `"test 0.0.1 (registry+...)"` inside any `[[package]]` block that references a bumped crate.
+/// Second-pass bump for `Cargo.lock`: update the `version` of the local `[[package]]` entry of a
+/// bumped crate, the one without a `source`, and `dependencies` entries like `"test 0.0.1"` that
+/// refer to it inside any `[[package]]` block.
 ///
 /// # Errors
 ///
@@ -1353,12 +1355,33 @@ fn transform_cargo_lock_dependencies(
         })
         .unwrap_or_default();
 
+    // A package with a `source` comes from a registry or git, and only those without one are
+    // local crates, which may share their name with one from a registry.
+    let mut local_packages = BTreeSet::new();
+    let mut sourced_packages = BTreeSet::new();
+    for segment in segments.iter().skip(1) {
+        let name = segment.iter().find_map(|line| quoted_value(line, "name"));
+        let version = segment
+            .iter()
+            .find_map(|line| quoted_value(line, "version"));
+        if let (Some(name), Some(version)) = (name, version) {
+            let package = (name.to_string(), version.to_string());
+            if segment_has_source(segment) {
+                sourced_packages.insert(package);
+            } else {
+                local_packages.insert(package);
+            }
+        }
+    }
+
     let mut changed_names = BTreeSet::new();
     for segment in &mut segments {
-        // Extract package name for this segment, if any, to handle `version` bump for the package itself.
+        // Extract package name for this segment, if any, to handle `version` bump for the
+        // package itself, unless it comes from a registry or git.
         let pkg_name_in_segment = segment
             .iter()
             .find_map(|l| quoted_value(l, "name"))
+            .filter(|_| !segment_has_source(segment))
             .map(str::to_string);
 
         let mut in_deps = false;
@@ -1384,9 +1407,15 @@ fn transform_cargo_lock_dependencies(
                     in_deps = false;
                     continue;
                 }
-                // Update dependency strings like `"pkg 0.1.0"` or `"pkg 0.1.0 (registry+...)"`
-                // by replacing the version token for any bumped package, regardless of
-                // whether the on-disk version matches `old_version` (handles stale locks).
+                // Update dependency strings like `"pkg 0.1.0"` on a local package by replacing
+                // the version token for any bumped package, regardless of whether the on-disk
+                // version matches `old_version` (handles stale locks). Cargo only adds the
+                // version when the lock has several packages with the name, and the source, as
+                // in `"pkg 0.1.0 (registry+...)"`, when it has several with the version too,
+                // and a string without one names the local package of that version if there is
+                // one. So a string with a source, or with the version of only packages from a
+                // registry or git, is left alone, unless it's the old version and the first
+                // pass already bumped the local package from it.
                 if let Some((head, rest)) = line.split_once('"')
                     && let Some((inside, tail)) = rest.rsplit_once('"')
                 {
@@ -1394,19 +1423,22 @@ fn transform_cargo_lock_dependencies(
                     if let Some(pkg_token) = tokens.next()
                         && let Some(bump) = bumped.get(pkg_token)
                         && let Some(ver_token) = tokens.next()
+                        && tokens.next().is_none()
                         && ver_token != bump.new_version
-                    {
-                        let rest: Vec<&str> = tokens.collect();
-                        let new_inside = if rest.is_empty() {
-                            format!("{pkg_token} {}", bump.new_version)
-                        } else {
-                            format!("{pkg_token} {} {}", bump.new_version, rest.join(" "))
-                        };
-                        if new_inside != inside {
-                            let pkg_token = pkg_token.to_string();
-                            *line = format!("{head}\"{new_inside}\"{tail}");
-                            changed_names.insert(pkg_token);
+                        && {
+                            let package = (pkg_token.to_string(), ver_token.to_string());
+                            local_packages.contains(&package)
+                                || !sourced_packages.contains(&package)
+                                || (ver_token == bump.old_version
+                                    && local_packages.contains(&(
+                                        pkg_token.to_string(),
+                                        bump.new_version.clone(),
+                                    )))
                         }
+                    {
+                        let pkg_token = pkg_token.to_string();
+                        *line = format!("{head}\"{pkg_token} {}\"{tail}", bump.new_version);
+                        changed_names.insert(pkg_token);
                     }
                 }
             }
@@ -1433,6 +1465,14 @@ fn transform_cargo_lock_dependencies(
     })
 }
 
+/// Whether a `[[package]]` segment of a `Cargo.lock` has a `source`, from a registry or git,
+/// unlike a local crate.
+fn segment_has_source(segment: &[String]) -> bool {
+    segment
+        .iter()
+        .any(|line| line.trim_start().starts_with("source ="))
+}
+
 /// The names in the `dependencies` of the `[[package]]` entry of the local crate `name`, the
 /// one without a `source`, in the segments of a `Cargo.lock`.
 fn cargo_lock_dependencies_of(segments: &[Vec<String>], name: &str) -> BTreeSet<String> {
@@ -1441,9 +1481,7 @@ fn cargo_lock_dependencies_of(segments: &[Vec<String>], name: &str) -> BTreeSet<
             .iter()
             .find_map(|line| quoted_value(line, "name"))
             .is_some_and(|segment_name| segment_name == name)
-            && !segment
-                .iter()
-                .any(|line| line.trim_start().starts_with("source ="))
+            && !segment_has_source(segment)
     }) else {
         return BTreeSet::new();
     };
@@ -1939,13 +1977,15 @@ fn read_toml_name(path: &Path, section: &str) -> AppResult<String> {
         .ok_or_else(|| format!("no [{section}].name in '{}'", path.display()))
 }
 
-/// Updates `version` only inside the `[[package]]` block whose `name` matches `package_name`.
+/// Updates `version` only inside the `[[package]]` block whose `name` matches `package_name`,
+/// and that has no `source` when `local_only`.
 /// Used for lock files (`Cargo.lock`, `uv.lock`) that contain one block per package.
 fn bump_package_in_lock(
     file: &Path,
     _old_version: &str,
     new_version: &str,
     package_name: &str,
+    local_only: bool,
     write: bool,
 ) -> AppResult<bool> {
     let source = fs::read_to_string(file)
@@ -1958,7 +1998,8 @@ fn bump_package_in_lock(
         let is_target = segment.first().is_some_and(|l| l.trim() == "[[package]]")
             && segment
                 .iter()
-                .any(|l| l.trim() == format!("name = \"{package_name}\""));
+                .any(|l| l.trim() == format!("name = \"{package_name}\""))
+            && !(local_only && segment_has_source(segment));
 
         if is_target {
             for line in segment.iter_mut() {
@@ -3311,6 +3352,146 @@ mod tests {
     }
 
     #[test]
+    fn cargo_lock_packages_from_a_registry_or_git_keep_their_version() {
+        let source = concat!(
+            "version = 4\n",
+            "\n",
+            "[[package]]\n",
+            "name = \"app\"\n",
+            "version = \"0.1.0\"\n",
+            "dependencies = [\n",
+            " \"log 0.4.35\",\n",
+            " \"log 0.4.999\",\n",
+            " \"log 0.4.999 (git+https://example.com/log#abc)\",\n",
+            " \"shim\",\n",
+            "]\n",
+            "\n",
+            "[[package]]\n",
+            "name = \"log\"\n",
+            "version = \"0.4.35\"\n",
+            "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+            "checksum = \"abc123\"\n",
+            "\n",
+            "[[package]]\n",
+            "name = \"log\"\n",
+            "version = \"0.4.999\"\n",
+            "\n",
+            "[[package]]\n",
+            "name = \"log\"\n",
+            "version = \"0.4.999\"\n",
+            "source = \"git+https://example.com/log#abc\"\n",
+            "\n",
+            "[[package]]\n",
+            "name = \"shim\"\n",
+            "version = \"1.0.0\"\n",
+            "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+            "checksum = \"def456\"\n",
+        );
+        let bumped = version_bumps(&[("log", "0.4.999", "0.5.0"), ("shim", "1.0.0", "1.1.0")]);
+
+        let transformed =
+            transform_cargo_lock_dependencies(source, &bumped, None).expect("transformed");
+
+        // only the local `log` and the dependency on it change
+        assert_eq!(
+            transformed.content,
+            source
+                .replace(" \"log 0.4.999\",", " \"log 0.5.0\",")
+                .replace(
+                    "name = \"log\"\nversion = \"0.4.999\"\n\n",
+                    "name = \"log\"\nversion = \"0.5.0\"\n\n"
+                )
+        );
+        assert_eq!(
+            transformed.dependencies,
+            ChangedDependencies {
+                releasing: BTreeSet::new(),
+                others: named(Ecosystem::Cargo, &["log"]),
+            }
+        );
+
+        // the first pass may already have bumped the local entry
+        let bumped_entry = source.replace(
+            "name = \"log\"\nversion = \"0.4.999\"\n\n",
+            "name = \"log\"\nversion = \"0.5.0\"\n\n",
+        );
+        let transformed =
+            transform_cargo_lock_dependencies(&bumped_entry, &bumped, None).expect("transformed");
+        assert_eq!(
+            transformed.content,
+            bumped_entry.replace(" \"log 0.4.999\",", " \"log 0.5.0\",")
+        );
+
+        // a lock that only uses the crate from the registry doesn't change
+        let registry_only = concat!(
+            "version = 4\n",
+            "\n",
+            "[[package]]\n",
+            "name = \"app\"\n",
+            "version = \"0.1.0\"\n",
+            "dependencies = [\n",
+            " \"log\",\n",
+            "]\n",
+            "\n",
+            "[[package]]\n",
+            "name = \"log\"\n",
+            "version = \"0.4.35\"\n",
+            "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+            "checksum = \"abc123\"\n",
+        );
+        let path_dependencies = BTreeSet::new();
+        assert!(
+            transform_cargo_lock_dependencies(
+                registry_only,
+                &bumped,
+                Some(("app", &path_dependencies))
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn cargo_dependencies_without_a_path_do_not_follow_local_crates() {
+        let bumped = version_bumps(&[("log", "0.4.999", "0.5.0")]);
+        let cargo_toml = concat!(
+            "[package]\n",
+            "name = \"app\"\n",
+            "version = \"0.1.0\"\n",
+            "\n",
+            "[workspace.dependencies]\n",
+            "log = \"0.4\"\n",
+            "\n",
+            "[dependencies]\n",
+            "log = \"0.4\"\n",
+            "\n",
+            "[build-dependencies]\n",
+            "log = { version = \"0.4\", git = \"https://example.com/log\" }\n",
+            "\n",
+            "[dev-dependencies]\n",
+            "log.workspace = true\n",
+            "\n",
+            "[target.'cfg(unix)'.dependencies.log]\n",
+            "version = \"0.4\"\n",
+            "registry = \"other\"\n",
+        );
+        assert!(transform_cargo_toml_dependencies(cargo_toml, &bumped, true).is_none());
+
+        let with_path = cargo_toml.replace(
+            "[workspace.dependencies]\nlog = \"0.4\"",
+            "[workspace.dependencies]\nlog = { version = \"0.4\", path = \"shim\" }",
+        );
+        let transformed =
+            transform_cargo_toml_dependencies(&with_path, &bumped, false).expect("transformed");
+        assert_eq!(
+            transformed.content,
+            with_path.replace(
+                "{ version = \"0.4\", path = \"shim\" }",
+                "{ version = \"0.5\", path = \"shim\" }"
+            )
+        );
+    }
+
+    #[test]
     fn bump_package_lock_deps_updates_local_entry_ranges() {
         let bumped = BTreeMap::from([(
             "pkg-a".to_string(),
@@ -3414,7 +3595,7 @@ mod tests {
             "library = { version = \"1.14.0\", path = \"../library\" } # caret\n",
             "\n",
             "[dev-dependencies]\n",
-            "library = \"=1.14.0\"\n",
+            "library = { version = \"=1.14.0\", path = \"../library\" }\n",
         );
         let transformed =
             transform_cargo_toml_dependencies(cargo_toml, &bumped, false).expect("changed");
@@ -4011,6 +4192,46 @@ mod tests {
     }
 
     #[test]
+    fn cargo_lock_bumps_only_the_local_crate_of_its_name() {
+        let dir = temp_path("cargo-lock-namesake");
+        fs::create_dir_all(&dir).expect("create dir");
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"log\"\nversion = \"0.4.999\"\n",
+        )
+        .expect("write manifest");
+        let lock = concat!(
+            "version = 4\n",
+            "\n",
+            "[[package]]\n",
+            "name = \"log\"\n",
+            "version = \"0.4.35\"\n",
+            "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+            "checksum = \"abc123\"\n",
+            "\n",
+            "[[package]]\n",
+            "name = \"log\"\n",
+            "version = \"0.4.999\"\n",
+            "dependencies = [\n",
+            " \"log 0.4.35\",\n",
+            "]\n",
+        );
+        let path = dir.join("Cargo.lock");
+        fs::write(&path, lock).expect("write lock");
+
+        assert_eq!(
+            apply_typed_change(&path, "0.4.999", "0.5.0").expect("apply typed change"),
+            TypedChange::Changed
+        );
+        assert_eq!(
+            fs::read_to_string(&path).expect("read lock"),
+            lock.replace("version = \"0.4.999\"", "version = \"0.5.0\"")
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn typed_change_preview_ignores_an_already_current_version() {
         let dir = temp_path("typed-preview-current");
         fs::create_dir_all(&dir).expect("create dir");
@@ -4277,8 +4498,7 @@ mod tests {
             package_json.replace("1.4.0 ||", "1.5.0 ||")
         );
 
-        let cargo_toml =
-            "[package]\nname = \"app\"\nversion = \"2.0.0\"\n\n[dependencies]\nlib = \"=11.4.0\"\n";
+        let cargo_toml = "[package]\nname = \"app\"\nversion = \"2.0.0\"\n\n[dependencies]\nlib = { version = \"=11.4.0\", path = \"../lib\" }\n";
         let transformed =
             transform_cargo_toml_dependencies(cargo_toml, &bumped, true).expect("rejected");
         assert_eq!(transformed.content, cargo_toml);

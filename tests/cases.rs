@@ -275,10 +275,15 @@ fn rust_subpackage_propagates_dependency_versions() {
         content.contains("test = { version = \"0.0.2\""),
         "inline table version should be bumped: {content}"
     );
-    // `test = "0.0.1"` in dev-dependencies
+    // `test = "0.0.1"` in dev-dependencies and `test = { version = "0.0.1" }` in
+    // build-dependencies have no `path`, so they come from crates.io instead
     assert!(
-        content.contains("test = \"0.0.2\""),
-        "string dep version should be bumped: {content}"
+        content.contains("test = \"0.0.1\""),
+        "string dep version should be left alone: {content}"
+    );
+    assert!(
+        content.contains("test = { version = \"0.0.1\" }"),
+        "inline table dep without a path should be left alone: {content}"
     );
     assert!(
         content.contains("other = \"1.0.0\""),
