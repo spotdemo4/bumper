@@ -218,7 +218,8 @@ struct RequirementChange {
     releases: bool,
 }
 
-/// How `requirement` changes for `bump`, when it names the old version.
+/// How `requirement` changes for `bump`, when it names the old version as a whole version:
+/// `1.4.0` names neither `11.4.0` nor `1.4.0.1`.
 ///
 /// A requirement that no longer accepts the new version, by `accepts`, or that `accepts` can't
 /// read, always changes, and releases its owner. One that still accepts it only rises to the
@@ -230,14 +231,40 @@ fn requirement_change(
     accepts: fn(&str, &str) -> Option<bool>,
     raise: bool,
 ) -> Option<RequirementChange> {
-    if bump.old_version == bump.new_version || !requirement.contains(&bump.old_version) {
+    if bump.old_version == bump.new_version {
+        return None;
+    }
+    let occurrences = version_occurrences(requirement, &bump.old_version);
+    if occurrences.is_empty() {
         return None;
     }
     let releases = accepts(requirement, &bump.new_version) != Some(true);
-    (releases || raise).then(|| RequirementChange {
-        requirement: requirement.replace(&bump.old_version, &bump.new_version),
-        releases,
+    (releases || raise).then(|| {
+        let mut changed = requirement.to_string();
+        for range in occurrences.into_iter().rev() {
+            changed.replace_range(range, &bump.new_version);
+        }
+        RequirementChange {
+            requirement: changed,
+            releases,
+        }
     })
+}
+
+/// The byte ranges where `version` occurs in `text` as a whole version, without a digit or a
+/// dot right before or after it.
+fn version_occurrences(text: &str, version: &str) -> Vec<Range<usize>> {
+    let is_version_char = |c: char| c.is_ascii_digit() || c == '.';
+    text.match_indices(version)
+        .map(|(start, version)| start..start.saturating_add(version.len()))
+        .filter(|range| {
+            let before = text
+                .get(..range.start)
+                .and_then(|before| before.chars().next_back());
+            let after = text.get(range.end..).and_then(|after| after.chars().next());
+            !before.is_some_and(is_version_char) && !after.is_some_and(is_version_char)
+        })
+        .collect()
 }
 
 /// The absolute, canonical form of `path`, or `path` itself when it doesn't exist.
@@ -1424,47 +1451,6 @@ fn transform_gleam_manifest_dependencies(
     })
 }
 
-/// How the Gradle `requirement` changes for `bump`, like [`requirement_change`], except that it
-/// only matches the old version as a whole version: `1.4.0` doesn't name `11.4.0` or `1.4.0.1`.
-fn gradle_requirement_change(
-    requirement: &str,
-    bump: &VersionBump,
-    accepts: fn(&str, &str) -> Option<bool>,
-    raise: bool,
-) -> Option<RequirementChange> {
-    if bump.old_version == bump.new_version {
-        return None;
-    }
-    let is_version_char = |c: char| c.is_ascii_digit() || c == '.';
-    let occurrences = requirement
-        .match_indices(&bump.old_version)
-        .map(|(start, version)| start..start.saturating_add(version.len()))
-        .filter(|range| {
-            let before = requirement
-                .get(..range.start)
-                .and_then(|before| before.chars().next_back());
-            let after = requirement
-                .get(range.end..)
-                .and_then(|after| after.chars().next());
-            !before.is_some_and(is_version_char) && !after.is_some_and(is_version_char)
-        })
-        .collect::<Vec<_>>();
-    if occurrences.is_empty() {
-        return None;
-    }
-    let releases = accepts(requirement, &bump.new_version) != Some(true);
-    (releases || raise).then(|| {
-        let mut changed = requirement.to_string();
-        for range in occurrences.into_iter().rev() {
-            changed.replace_range(range, &bump.new_version);
-        }
-        RequirementChange {
-            requirement: changed,
-            releases,
-        }
-    })
-}
-
 /// What a Gradle version of `kind` accepts, by [`requirement_change`]'s signature.
 fn gradle_accepts_for(kind: VersionKind) -> fn(&str, &str) -> Option<bool> {
     match kind {
@@ -1493,7 +1479,7 @@ fn transform_gradle_build_dependencies(
         let Some(bump) = bumped.get(&requirement.module) else {
             continue;
         };
-        let Some(change) = gradle_requirement_change(
+        let Some(change) = requirement_change(
             &requirement.version,
             bump,
             gradle_accepts_for(requirement.kind),
@@ -1545,8 +1531,7 @@ impl CatalogChanges {
         let Some(version) = item.as_str() else {
             return;
         };
-        let Some(change) =
-            gradle_requirement_change(version, bump, gradle_accepts_for(kind), raise)
+        let Some(change) = requirement_change(version, bump, gradle_accepts_for(kind), raise)
         else {
             return;
         };
@@ -1631,8 +1616,7 @@ fn transform_gradle_catalog_dependencies(
                 let Some(version) = notation.get(range.clone()) else {
                     continue;
                 };
-                let Some(change) = gradle_requirement_change(version, bump, gradle_accepts, raise)
-                else {
+                let Some(change) = requirement_change(version, bump, gradle_accepts, raise) else {
                     continue;
                 };
                 let mut updated = notation.to_string();
@@ -4008,6 +3992,59 @@ mod tests {
             false,
         );
         assert!(transformed.is_none());
+    }
+
+    #[test]
+    fn requirements_only_match_whole_versions() {
+        let bump = |old_version: &str, new_version: &str| VersionBump {
+            old_version: old_version.to_string(),
+            new_version: new_version.to_string(),
+        };
+        let change = |requirement: &str, bump: &VersionBump| {
+            requirement_change(requirement, bump, |_, _| Some(false), false)
+                .map(|change| change.requirement)
+        };
+        let minor = bump("1.4.0", "1.5.0");
+        assert_eq!(change("=1.4.0", &minor).as_deref(), Some("=1.5.0"));
+        assert_eq!(
+            change(">=1.4.0, <2", &minor).as_deref(),
+            Some(">=1.5.0, <2")
+        );
+        assert_eq!(
+            change("1.4.0 - 1.4.0", &minor).as_deref(),
+            Some("1.5.0 - 1.5.0")
+        );
+        assert_eq!(
+            change("1.4.0-beta.2", &minor).as_deref(),
+            Some("1.5.0-beta.2")
+        );
+        for requirement in ["=11.4.0", "=1.4.0.1", "^21.4.0", "~1.4.01"] {
+            assert_eq!(change(requirement, &minor), None, "{requirement}");
+        }
+        let prerelease = bump("1.4.0-beta.1", "1.4.0-beta.2");
+        assert_eq!(change("=1.4.0-beta.10", &prerelease), None);
+    }
+
+    #[test]
+    fn npm_and_cargo_requirements_only_match_whole_versions() {
+        let bumped = version_bumps(&[("lib", "1.4.0", "1.5.0")]);
+        let package_json = "{\n  \"dependencies\": {\n    \"lib\": \"11.4.0\"\n  }\n}\n";
+        assert!(transform_package_json_dependencies(package_json, &bumped, true).is_none());
+        let package_json = "{\n  \"dependencies\": {\n    \"lib\": \"1.4.0 || 11.4.0\"\n  }\n}\n";
+        let transformed =
+            transform_package_json_dependencies(package_json, &bumped, true).expect("transformed");
+        assert_eq!(
+            transformed.content,
+            package_json.replace("1.4.0 ||", "1.5.0 ||")
+        );
+
+        let cargo_toml =
+            "[package]\nname = \"app\"\nversion = \"2.0.0\"\n\n[dependencies]\nlib = \"=11.4.0\"\n";
+        assert!(transform_cargo_toml_dependencies(cargo_toml, &bumped, true).is_none());
+        let cargo_toml = cargo_toml.replace("=11.4.0", "=1.4.0");
+        let transformed =
+            transform_cargo_toml_dependencies(&cargo_toml, &bumped, false).expect("transformed");
+        assert_eq!(transformed.content, cargo_toml.replace("=1.4.0", "=1.5.0"));
     }
 
     #[test]
