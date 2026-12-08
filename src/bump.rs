@@ -10,7 +10,10 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::erlang::{app_src_version_range, is_app_src_name};
-use crate::requirement::{cargo_accepts, is_npm_local, npm_accepts};
+use crate::gradle::{self, VersionKind, catalog_module, module_coordinates};
+use crate::requirement::{
+    cargo_accepts, gradle_accepts, gradle_strictly_accepts, is_npm_local, npm_accepts,
+};
 
 type AppResult<T> = Result<T, String>;
 
@@ -47,6 +50,8 @@ pub enum Ecosystem {
     Cargo,
     /// Names from `pyproject.toml` and `uv.lock`.
     Python,
+    /// Maven coordinates `group:name` of the projects of Gradle builds.
+    Gradle,
 }
 
 /// The name of a package in its ecosystem.
@@ -247,6 +252,9 @@ enum DependencyFormat {
     CargoToml,
     CargoLock,
     GleamManifest,
+    GradleBuild,
+    GradleCatalog,
+    GradleLock,
 }
 
 impl DependencyFormat {
@@ -257,6 +265,9 @@ impl DependencyFormat {
             "Cargo.toml" => Some(Self::CargoToml),
             "Cargo.lock" => Some(Self::CargoLock),
             "manifest.toml" => Some(Self::GleamManifest),
+            name if gradle::is_build_file(name) => Some(Self::GradleBuild),
+            name if gradle::is_version_catalog(name) => Some(Self::GradleCatalog),
+            name if gradle::is_lockfile(name) => Some(Self::GradleLock),
             _ => None,
         }
     }
@@ -266,6 +277,7 @@ impl DependencyFormat {
         match self {
             Self::PackageJson | Self::PackageLock => Some(Ecosystem::Npm),
             Self::CargoToml | Self::CargoLock => Some(Ecosystem::Cargo),
+            Self::GradleBuild | Self::GradleCatalog | Self::GradleLock => Some(Ecosystem::Gradle),
             Self::GleamManifest => None,
         }
     }
@@ -461,6 +473,13 @@ fn evaluate_dependency_update(
                 .and_then(|source| gleam_dependencies(&source));
             transform_gleam_manifest_dependencies(file, &source, &bumps.local, shipped.as_ref())
         }
+        DependencyFormat::GradleBuild => {
+            transform_gradle_build_dependencies(&source, &bumped, bumps.raises(file))
+        }
+        DependencyFormat::GradleCatalog => {
+            transform_gradle_catalog_dependencies(&source, &bumped, bumps.raises(file))
+        }
+        DependencyFormat::GradleLock => transform_gradle_lock_dependencies(&source, &bumped),
     };
     let Some(transformed) = transformed else {
         return Ok(DependencyUpdate::Unchanged);
@@ -1402,6 +1421,353 @@ fn transform_gleam_manifest_dependencies(
     Some(DependencyTransform {
         content: doc.to_string(),
         dependencies: ChangedDependencies { releasing, others },
+    })
+}
+
+/// How the Gradle `requirement` changes for `bump`, like [`requirement_change`], except that it
+/// only matches the old version as a whole version: `1.4.0` doesn't name `11.4.0` or `1.4.0.1`.
+fn gradle_requirement_change(
+    requirement: &str,
+    bump: &VersionBump,
+    accepts: fn(&str, &str) -> Option<bool>,
+    raise: bool,
+) -> Option<RequirementChange> {
+    if bump.old_version == bump.new_version {
+        return None;
+    }
+    let is_version_char = |c: char| c.is_ascii_digit() || c == '.';
+    let occurrences = requirement
+        .match_indices(&bump.old_version)
+        .map(|(start, version)| start..start.saturating_add(version.len()))
+        .filter(|range| {
+            let before = requirement
+                .get(..range.start)
+                .and_then(|before| before.chars().next_back());
+            let after = requirement
+                .get(range.end..)
+                .and_then(|after| after.chars().next());
+            !before.is_some_and(is_version_char) && !after.is_some_and(is_version_char)
+        })
+        .collect::<Vec<_>>();
+    if occurrences.is_empty() {
+        return None;
+    }
+    let releases = accepts(requirement, &bump.new_version) != Some(true);
+    (releases || raise).then(|| {
+        let mut changed = requirement.to_string();
+        for range in occurrences.into_iter().rev() {
+            changed.replace_range(range, &bump.new_version);
+        }
+        RequirementChange {
+            requirement: changed,
+            releases,
+        }
+    })
+}
+
+/// What a Gradle version of `kind` accepts, by [`requirement_change`]'s signature.
+fn gradle_accepts_for(kind: VersionKind) -> fn(&str, &str) -> Option<bool> {
+    match kind {
+        VersionKind::Require => gradle_accepts,
+        VersionKind::Strictly => gradle_strictly_accepts,
+        VersionKind::Prefer => |_, _| Some(true),
+    }
+}
+
+/// Updates the versions of bumped modules that a Gradle build file requires, read by
+/// [`gradle::requirements`]. A version that still accepts the new version only rises when
+/// `raise`. One that doesn't accept it releases the owner unless it's in a test configuration,
+/// which only reaches the owner's own tests.
+fn transform_gradle_build_dependencies(
+    source: &str,
+    bumped: &BTreeMap<String, VersionBump>,
+    raise: bool,
+) -> Option<DependencyTransform> {
+    if bumped.is_empty() {
+        return None;
+    }
+    let mut edits = Vec::new();
+    let mut releasing = BTreeSet::new();
+    let mut others = BTreeSet::new();
+    for requirement in gradle::requirements(source) {
+        let Some(bump) = bumped.get(&requirement.module) else {
+            continue;
+        };
+        let Some(change) = gradle_requirement_change(
+            &requirement.version,
+            bump,
+            gradle_accepts_for(requirement.kind),
+            raise,
+        ) else {
+            continue;
+        };
+        if change.releases && requirement.shipped {
+            releasing.insert(requirement.module);
+        } else {
+            others.insert(requirement.module);
+        }
+        edits.push((requirement.range, change.requirement));
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    let mut content = source.to_string();
+    for (range, replacement) in edits {
+        if content.get(range.clone()).is_some() {
+            content.replace_range(range, &replacement);
+        }
+    }
+    Some(DependencyTransform {
+        content,
+        dependencies: ChangedDependencies::named(Ecosystem::Gradle, releasing, others),
+    })
+}
+
+/// The modules whose versions a Gradle version catalog update changes, by whether they release
+/// the catalog's owner.
+#[derive(Default)]
+struct CatalogChanges {
+    releasing: BTreeSet<String>,
+    others: BTreeSet<String>,
+}
+
+impl CatalogChanges {
+    /// Updates the version of `kind` in `item`, a string, for `module`.
+    fn change(
+        &mut self,
+        item: &mut toml_edit::Item,
+        module: &str,
+        bump: &VersionBump,
+        kind: VersionKind,
+        raise: bool,
+    ) {
+        let Some(version) = item.as_str() else {
+            return;
+        };
+        let Some(change) =
+            gradle_requirement_change(version, bump, gradle_accepts_for(kind), raise)
+        else {
+            return;
+        };
+        set_toml_string(item, &change.requirement);
+        if change.releases {
+            self.releasing.insert(module.to_string());
+        } else {
+            self.others.insert(module.to_string());
+        }
+    }
+
+    /// Updates the versions in `version`, a catalog version: a string, or a table with
+    /// `strictly`, `require` and `prefer`.
+    fn change_version(
+        &mut self,
+        version: &mut toml_edit::Item,
+        module: &str,
+        bump: &VersionBump,
+        raise: bool,
+    ) {
+        if version.is_str() {
+            self.change(version, module, bump, VersionKind::Require, raise);
+            return;
+        }
+        let Some(table) = version.as_table_like_mut() else {
+            return;
+        };
+        for (key, kind) in [
+            ("strictly", VersionKind::Strictly),
+            ("require", VersionKind::Require),
+            ("prefer", VersionKind::Prefer),
+        ] {
+            if let Some(item) = table.get_mut(key) {
+                self.change(item, module, bump, kind, raise);
+            }
+        }
+    }
+}
+
+/// Replaces the string in `item`, keeping its decoration.
+fn set_toml_string(item: &mut toml_edit::Item, value: &str) {
+    if let Some(current) = item.as_value_mut() {
+        let decor = current.decor().clone();
+        *current = toml_edit::Value::from(value);
+        *current.decor_mut() = decor;
+    }
+}
+
+/// Updates the versions of bumped modules in a Gradle version catalog: those of its
+/// `[libraries]`, and the `[versions]` that they reference with `version.ref` when every
+/// library and plugin that references a version is a bumped module with the same bump. The
+/// catalog doesn't say which configurations use a library, so a version that no longer accepts
+/// the new version always releases its owner.
+fn transform_gradle_catalog_dependencies(
+    source: &str,
+    bumped: &BTreeMap<String, VersionBump>,
+    raise: bool,
+) -> Option<DependencyTransform> {
+    if bumped.is_empty() {
+        return None;
+    }
+    let mut doc: toml_edit::DocumentMut = source.parse().ok()?;
+    let mut changes = CatalogChanges::default();
+    // the modules of the libraries that reference each version, `None` for one that isn't
+    // bumped or a plugin
+    let mut references = BTreeMap::<String, Vec<Option<String>>>::new();
+
+    if let Some(libraries) = doc
+        .get_mut("libraries")
+        .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        for (_, library) in libraries.iter_mut() {
+            let module = catalog_module(library);
+            let bump = module.as_ref().and_then(|module| bumped.get(module));
+            if let Some(notation) = library.as_str() {
+                let (Some(module), Some(bump)) = (&module, bump) else {
+                    continue;
+                };
+                let Some((_, Some(range))) = module_coordinates(notation) else {
+                    continue;
+                };
+                let Some(version) = notation.get(range.clone()) else {
+                    continue;
+                };
+                let Some(change) = gradle_requirement_change(version, bump, gradle_accepts, raise)
+                else {
+                    continue;
+                };
+                let mut updated = notation.to_string();
+                updated.replace_range(range, &change.requirement);
+                set_toml_string(library, &updated);
+                if change.releases {
+                    changes.releasing.insert(module.clone());
+                } else {
+                    changes.others.insert(module.clone());
+                }
+                continue;
+            }
+            let Some(version) = library
+                .as_table_like_mut()
+                .and_then(|library| library.get_mut("version"))
+            else {
+                continue;
+            };
+            if let Some(reference) = version
+                .as_table_like()
+                .and_then(|version| version.get("ref"))
+                .and_then(toml_edit::Item::as_str)
+            {
+                references
+                    .entry(reference.to_string())
+                    .or_default()
+                    .push(module.filter(|module| bumped.contains_key(module)));
+                continue;
+            }
+            if let (Some(module), Some(bump)) = (&module, bump) {
+                changes.change_version(version, module, bump, raise);
+            }
+        }
+    }
+    change_shared_catalog_versions(&mut doc, references, bumped, raise, &mut changes);
+
+    if changes.releasing.is_empty() && changes.others.is_empty() {
+        return None;
+    }
+    Some(DependencyTransform {
+        content: doc.to_string(),
+        dependencies: ChangedDependencies::named(
+            Ecosystem::Gradle,
+            changes.releasing,
+            changes.others,
+        ),
+    })
+}
+
+/// Updates the `[versions]` of a Gradle version catalog that libraries reference with
+/// `version.ref`, by `references`, the modules of the libraries that reference each version,
+/// with `None` for a library that isn't a bumped module. A version changes only when every
+/// library and plugin that references it is a bumped module with the same bump.
+fn change_shared_catalog_versions(
+    doc: &mut toml_edit::DocumentMut,
+    mut references: BTreeMap<String, Vec<Option<String>>>,
+    bumped: &BTreeMap<String, VersionBump>,
+    raise: bool,
+    changes: &mut CatalogChanges,
+) {
+    if let Some(plugins) = doc.get("plugins").and_then(toml_edit::Item::as_table_like) {
+        for (_, plugin) in plugins.iter() {
+            if let Some(reference) = plugin
+                .as_table_like()
+                .and_then(|plugin| plugin.get("version"))
+                .and_then(toml_edit::Item::as_table_like)
+                .and_then(|version| version.get("ref"))
+                .and_then(toml_edit::Item::as_str)
+            {
+                references
+                    .entry(reference.to_string())
+                    .or_default()
+                    .push(None);
+            }
+        }
+    }
+    if let Some(versions) = doc
+        .get_mut("versions")
+        .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        for (key, modules) in references {
+            let Some(modules) = modules.into_iter().collect::<Option<BTreeSet<_>>>() else {
+                continue;
+            };
+            let mut bumps = modules.iter().filter_map(|module| bumped.get(module));
+            let Some(bump) = bumps.next() else {
+                continue;
+            };
+            if bumps.any(|other| other != bump) {
+                continue;
+            }
+            let Some(version) = versions.get_mut(&key) else {
+                continue;
+            };
+            let mut shared = CatalogChanges::default();
+            shared.change_version(version, &key, bump, raise);
+            let releases = !shared.releasing.is_empty();
+            if releases || !shared.others.is_empty() {
+                let target = if releases {
+                    &mut changes.releasing
+                } else {
+                    &mut changes.others
+                };
+                target.extend(modules);
+            }
+        }
+    }
+}
+
+/// Updates the locked versions of bumped modules in a Gradle lockfile, whose entries are
+/// `group:name:version=configurations`. A lockfile doesn't change what the owner's users
+/// resolve, so it never releases its owner.
+fn transform_gradle_lock_dependencies(
+    source: &str,
+    bumped: &BTreeMap<String, VersionBump>,
+) -> Option<DependencyTransform> {
+    let mut changed = BTreeSet::new();
+    let mut content = String::with_capacity(source.len());
+    for line in source.split_inclusive('\n') {
+        let updated = line.split_once('=').and_then(|(coordinates, rest)| {
+            let (module, version) = coordinates.rsplit_once(':')?;
+            let bump = bumped.get(module)?;
+            (version == bump.old_version && bump.old_version != bump.new_version).then(|| {
+                changed.insert(module.to_string());
+                format!("{module}:{}={rest}", bump.new_version)
+            })
+        });
+        content.push_str(updated.as_deref().unwrap_or(line));
+    }
+    if changed.is_empty() {
+        return None;
+    }
+    Some(DependencyTransform {
+        content,
+        dependencies: ChangedDependencies::named(Ecosystem::Gradle, BTreeSet::new(), changed),
     })
 }
 
@@ -3528,5 +3894,171 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gradle_build_requirements_follow_gradle_semantics() {
+        let source = concat!(
+            "version = \"2.0.0\"\n",
+            "dependencies {\n",
+            "    api(\"com.example:lib:1.14.1\")\n",
+            "    implementation(\"com.example:strict:1.14.1!!\")\n",
+            "    implementation(\"com.example:pinned\") { version { strictly(\"1.14.1\") } }\n",
+            "    testImplementation(\"com.example:tested:1.14.1!!\")\n",
+            "    implementation(\"com.example:other:1.14.1\")\n",
+            "}\n",
+        );
+        let bumped = version_bumps(&[
+            ("com.example:lib", "1.14.1", "1.15.0"),
+            ("com.example:strict", "1.14.1", "1.15.0"),
+            ("com.example:pinned", "1.14.1", "1.15.0"),
+            ("com.example:tested", "1.14.1", "1.15.0"),
+        ]);
+
+        // a bare version still accepts the new version, so it only rises when the owner releases
+        let transformed =
+            transform_gradle_build_dependencies(source, &bumped, false).expect("transform");
+        assert_eq!(
+            transformed.content,
+            source
+                .replace("strict:1.14.1!!", "strict:1.15.0!!")
+                .replace("strictly(\"1.14.1\")", "strictly(\"1.15.0\")")
+                .replace("tested:1.14.1!!", "tested:1.15.0!!")
+        );
+        assert_eq!(
+            transformed.dependencies,
+            ChangedDependencies {
+                releasing: named(
+                    Ecosystem::Gradle,
+                    &["com.example:pinned", "com.example:strict"]
+                ),
+                // a test configuration only reaches the owner's own tests
+                others: named(Ecosystem::Gradle, &["com.example:tested"]),
+            }
+        );
+
+        let transformed =
+            transform_gradle_build_dependencies(source, &bumped, true).expect("transform");
+        assert!(
+            transformed
+                .content
+                .contains("api(\"com.example:lib:1.15.0\")")
+        );
+        assert!(transformed.content.contains("\"com.example:other:1.14.1\""));
+        assert_eq!(
+            transformed.dependencies.others,
+            named(
+                Ecosystem::Gradle,
+                &["com.example:lib", "com.example:tested"]
+            )
+        );
+    }
+
+    #[test]
+    fn gradle_catalog_updates_libraries_and_shared_versions() {
+        let source = concat!(
+            "[versions]\n",
+            "trevrpc = \"1.14.1\" # shared by the runtime\n",
+            "mixed = \"1.14.1\"\n",
+            "pinned = { strictly = \"1.14.1\" }\n",
+            "\n",
+            "[libraries]\n",
+            "trevrpc-core = { module = \"zip.trev.trevrpc:core\", version.ref = \"trevrpc\" }\n",
+            "trevrpc-cronet = { group = \"zip.trev.trevrpc\", name = \"transport-cronet\", version.ref = \"trevrpc\" }\n",
+            "mixed-core = { module = \"zip.trev.trevrpc:core\", version.ref = \"mixed\" }\n",
+            "mixed-other = { module = \"com.example:other\", version.ref = \"mixed\" }\n",
+            "pinned-core = { module = \"zip.trev.trevrpc:core\", version.ref = \"pinned\" }\n",
+            "notation = \"zip.trev.trevrpc:core:1.14.1!!\"\n",
+            "strict = { module = \"zip.trev.trevrpc:core\", version = { strictly = \"[1.14,1.15)\", prefer = \"1.14.1\" } }\n",
+        );
+        let bumped = version_bumps(&[
+            ("zip.trev.trevrpc:core", "1.14.1", "1.15.0"),
+            ("zip.trev.trevrpc:transport-cronet", "1.14.1", "1.15.0"),
+        ]);
+        let transformed =
+            transform_gradle_catalog_dependencies(source, &bumped, true).expect("transform");
+        assert_eq!(
+            transformed.content,
+            source
+                .replace(
+                    "trevrpc = \"1.14.1\" # shared",
+                    "trevrpc = \"1.15.0\" # shared"
+                )
+                .replace(
+                    "pinned = { strictly = \"1.14.1\" }",
+                    "pinned = { strictly = \"1.15.0\" }"
+                )
+                .replace("core:1.14.1!!", "core:1.15.0!!")
+                .replace("prefer = \"1.14.1\"", "prefer = \"1.15.0\"")
+        );
+        // the range doesn't name the old version, so it stays
+        assert!(transformed.content.contains("[1.14,1.15)"));
+        assert_eq!(
+            transformed.dependencies,
+            ChangedDependencies {
+                releasing: named(Ecosystem::Gradle, &["zip.trev.trevrpc:core"]),
+                others: named(Ecosystem::Gradle, &["zip.trev.trevrpc:transport-cronet"]),
+            }
+        );
+
+        // a version that still accepts the new version doesn't change without a release
+        let transformed = transform_gradle_catalog_dependencies(
+            "[libraries]\ncore = \"zip.trev.trevrpc:core:1.14.1\"\n",
+            &bumped,
+            false,
+        );
+        assert!(transformed.is_none());
+    }
+
+    #[test]
+    fn gradle_requirements_only_match_whole_versions() {
+        let source = concat!(
+            "dependencies {\n",
+            "    api(\"com.example:lib:11.4.0!!\")\n",
+            "    api(\"com.example:other:1.4.0.1!!\")\n",
+            "    api(\"com.example:range:[1.4.0,11.4.0)\")\n",
+            "}\n",
+        );
+        let bumped = version_bumps(&[
+            ("com.example:lib", "1.4.0", "1.5.0"),
+            ("com.example:other", "1.4.0", "1.5.0"),
+            ("com.example:range", "1.4.0", "1.5.0"),
+        ]);
+        let transformed =
+            transform_gradle_build_dependencies(source, &bumped, true).expect("transform");
+        assert_eq!(
+            transformed.content,
+            source.replace("[1.4.0,11.4.0)", "[1.5.0,11.4.0)")
+        );
+        assert_eq!(
+            transformed.dependencies,
+            ChangedDependencies {
+                releasing: BTreeSet::new(),
+                others: named(Ecosystem::Gradle, &["com.example:range"]),
+            }
+        );
+    }
+
+    #[test]
+    fn gradle_lockfiles_never_release_their_owner() {
+        let source = concat!(
+            "# This is a Gradle generated file for dependency locking.\n",
+            "com.example:other:1.14.1=compileClasspath\n",
+            "zip.trev.trevrpc:core:1.14.1=compileClasspath,runtimeClasspath\n",
+            "empty=annotationProcessor\n",
+        );
+        let bumped = version_bumps(&[("zip.trev.trevrpc:core", "1.14.1", "1.15.0")]);
+        let transformed = transform_gradle_lock_dependencies(source, &bumped).expect("transform");
+        assert_eq!(
+            transformed.content,
+            source.replace("core:1.14.1=", "core:1.15.0=")
+        );
+        assert_eq!(
+            transformed.dependencies,
+            ChangedDependencies {
+                releasing: BTreeSet::new(),
+                others: named(Ecosystem::Gradle, &["zip.trev.trevrpc:core"]),
+            }
+        );
     }
 }

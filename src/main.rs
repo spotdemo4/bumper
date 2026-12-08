@@ -304,7 +304,7 @@ fn propagate_dependency_updates(
     }
     let bumps = plan.dependency_bumps();
     println!(
-        "propagating version bumps for {} package(s) to package.json, package-lock.json, Cargo.toml, Cargo.lock and Gleam manifest.toml dependencies...",
+        "propagating version bumps for {} package(s) to package.json, package-lock.json, Cargo.toml, Cargo.lock, Gleam manifest.toml and Gradle build, version catalog and lockfile dependencies...",
         plan.releases.len()
     );
     for relative in plan.dependency_files.keys() {

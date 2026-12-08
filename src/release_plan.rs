@@ -4,14 +4,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use bumper::bump::{
-    ChangedDependency, DependencyBumps, DependencyUpdate, PackageName, VersionBump,
+    ChangedDependency, DependencyBumps, DependencyUpdate, Ecosystem, PackageName, VersionBump,
     package_name_for_file, preview_dependency_update,
 };
 use bumper::go::{
     ModuleUpdate, PathMajor, is_buf_template, is_proto, local_replacements, read_module_path,
     required_module_path, rewrite_file, split_path_major, workspace_uses,
 };
-use bumper::gradle::{Build, is_build_file, is_settings_file, project_dependencies};
+use bumper::gradle::{Gradle, is_build_file, is_settings_file};
 use bumper::package::{Package, package_markers, package_version};
 use git2::{Oid, Repository};
 
@@ -239,13 +239,16 @@ pub fn build_release_plan(mut input: PlanInput<'_>) -> AppResult<ReleasePlan> {
         states.insert(path, state);
     }
 
+    let gradle = load_gradle(&input);
+    add_gradle_names(&input, &gradle, &mut states);
+
     propagate_descendants(&mut states, &deepest_first, &parents);
     align_groups(&mut states, input.groups)?;
     let go = go_repository(&input);
     let Propagation {
         dependency_files,
         go_files,
-    } = propagate_dependencies(&input, &go, &mut states, &deepest_first, &parents)?;
+    } = propagate_dependencies(&input, &go, &gradle, &mut states, &deepest_first, &parents)?;
     drop_group_propagation(&mut states, input.groups);
 
     let releases = materialize_releases(&states)?;
@@ -362,6 +365,7 @@ struct Propagation {
 fn propagate_dependencies(
     input: &PlanInput<'_>,
     go: &GoRepository,
+    gradle: &Gradle,
     states: &mut BTreeMap<PathBuf, PackageState>,
     deepest_first: &[PathBuf],
     parents: &BTreeMap<PathBuf, PathBuf>,
@@ -370,7 +374,7 @@ fn propagate_dependencies(
         dependency_files: BTreeMap::new(),
         go_files: BTreeMap::new(),
     };
-    let gradle_edges = gradle_project_dependencies(input)?;
+    let gradle_edges = gradle_project_dependencies(input, gradle)?;
 
     loop {
         if active_package_count(states) == 0 {
@@ -487,32 +491,66 @@ struct GradleEdge {
     manifest: PathBuf,
 }
 
-/// The Gradle project dependencies between packages in the tracked build files, read through
-/// the builds of the tracked settings files. Dependencies on the projects of the build file's
-/// own package and dependencies in test configurations are left out.
-fn gradle_project_dependencies(input: &PlanInput<'_>) -> AppResult<Vec<GradleEdge>> {
-    let file_name = |file: &Path| {
-        file.file_name()
-            .and_then(OsStr::to_str)
-            .map(str::to_string)
-            .unwrap_or_default()
+/// The Gradle builds of the tracked settings and build files, read from the tracked files.
+fn load_gradle(input: &PlanInput<'_>) -> Gradle {
+    let named = |predicate: fn(&str) -> bool| {
+        input
+            .tracked_files
+            .iter()
+            .filter(|file| {
+                file.file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(predicate)
+            })
+            .cloned()
+            .collect::<Vec<_>>()
     };
-    let builds = input
-        .tracked_files
-        .iter()
-        .filter(|file| is_settings_file(&file_name(file)))
-        .filter_map(|file| {
-            let source = fs::read_to_string(file).ok()?;
-            Some(Build::parse(file.parent()?, &source))
-        })
-        .collect::<Vec<_>>();
-    if builds.is_empty() {
-        return Ok(Vec::new());
-    }
+    let read = |path: &Path| {
+        input
+            .tracked_paths
+            .contains(path)
+            .then(|| fs::read_to_string(path).ok())
+            .flatten()
+    };
+    Gradle::load(&named(is_settings_file), &named(is_build_file), &read)
+}
 
+/// Names each package after the Maven coordinates of the Gradle projects whose directories
+/// it contains, so dependencies on those coordinates follow its releases.
+fn add_gradle_names(
+    input: &PlanInput<'_>,
+    gradle: &Gradle,
+    states: &mut BTreeMap<PathBuf, PackageState>,
+) {
+    for (directory, coordinates) in gradle.project_coordinates() {
+        let Ok(owner) =
+            resolve_known_package_owner(input.repo_root, directory, input.known_packages)
+        else {
+            continue;
+        };
+        if let Some(state) = states.get_mut(&owner.path) {
+            state
+                .names
+                .insert(PackageName::new(Ecosystem::Gradle, coordinates));
+        }
+    }
+}
+
+/// The Gradle dependencies between packages in the tracked build files on the directories of
+/// other projects: project dependencies, and dependencies on the projects of included builds.
+/// Dependencies on the projects of the build file's own package and dependencies in test
+/// configurations are left out.
+fn gradle_project_dependencies(
+    input: &PlanInput<'_>,
+    gradle: &Gradle,
+) -> AppResult<Vec<GradleEdge>> {
     let mut edges = Vec::new();
     for file in input.tracked_files {
-        if !is_build_file(&file_name(file)) {
+        let is_build = file
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(is_build_file);
+        if !is_build {
             continue;
         }
         let Ok(source) = fs::read_to_string(file) else {
@@ -520,7 +558,7 @@ fn gradle_project_dependencies(input: &PlanInput<'_>) -> AppResult<Vec<GradleEdg
         };
         let consumer = resolve_known_package_owner(input.repo_root, file, input.known_packages)?;
         let manifest = repository_relative(input.repo_root, file)?;
-        for dependency in project_dependencies(file, &source, &builds) {
+        for dependency in gradle.dependencies(file, &source) {
             // a project outside the repository belongs to no package
             let Ok(producer) = resolve_known_package_owner(
                 input.repo_root,

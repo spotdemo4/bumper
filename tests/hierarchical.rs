@@ -1498,6 +1498,138 @@ fn gradle_project_dependencies_release_the_dependent_package() {
 }
 
 #[test]
+fn gradle_coordinates_follow_included_builds_requirements_and_lockfiles() {
+    let pinned = "version = \"4.0.0\"\n\ndependencies {\n    implementation(\"com.example:core:1.4.0!!\")\n}\n";
+    let consumer = concat!(
+        "version = \"3.0.0\"\n",
+        "\n",
+        "dependencies {\n",
+        "    api(libs.library.core)\n",
+        "    testImplementation(\"com.example:core:1.4.0!!\")\n",
+        "}\n",
+    );
+    let catalog = "[versions]\nlibrary = \"1.4.0\"\n\n[libraries]\nlibrary-core = { module = \"com.example:core\", version.ref = \"library\" }\n";
+    let lockfile = "com.example:core:1.4.0=compileClasspath,runtimeClasspath\nempty=\n";
+    let (local, _remote, repo) = files_fixture(
+        "gradle-coordinates",
+        &[
+            (
+                "package.json",
+                "{\n  \"name\": \"root\",\n  \"version\": \"1.0.0\"\n}\n",
+            ),
+            (
+                "library/settings.gradle.kts",
+                "rootProject.name = \"library\"\ninclude(\"core\")\n",
+            ),
+            (
+                "library/build.gradle.kts",
+                "version = \"1.4.0\"\n\nallprojects {\n    group = \"com.example\"\n}\n",
+            ),
+            ("library/core/build.gradle.kts", "dependencies {}\n"),
+            (
+                "app/settings.gradle.kts",
+                "rootProject.name = \"app\"\nincludeBuild(\"../library\")\n",
+            ),
+            (
+                "app/build.gradle.kts",
+                "version = \"2.0.0\"\n\ndependencies {\n    implementation(\"com.example:core\")\n}\n",
+            ),
+            ("pinned/build.gradle.kts", pinned),
+            ("pinned/gradle.lockfile", lockfile),
+            ("consumer/build.gradle.kts", consumer),
+            ("consumer/gradle/libs.versions.toml", catalog),
+            ("consumer/gradle.lockfile", lockfile),
+        ],
+    );
+    let baseline = commit_all(&repo, "chore: initialize builds");
+    for name in [
+        "v1.0.0",
+        "library/v1.4.0",
+        "app/v2.0.0",
+        "pinned/v4.0.0",
+        "consumer/v3.0.0",
+    ] {
+        tag(&repo, name, baseline);
+    }
+    fs::create_dir_all(local.path().join("library/core/src")).expect("create core sources");
+    fs::write(
+        local.path().join("library/core/src/Core.kt"),
+        "object Core\n",
+    )
+    .expect("write core source");
+    commit_all(&repo, "feat: add core");
+
+    let output = run_bumper(&local);
+
+    assert!(
+        output.status.success(),
+        "bumper failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    repo.revparse_single("refs/tags/library/v1.5.0")
+        .expect("find library tag");
+    // the included build substitutes the dependency with its project
+    assert!(
+        stdout.contains(
+            "propagated from dependency library (com.example:core via app/build.gradle.kts)"
+        ),
+        "{stdout}"
+    );
+    repo.revparse_single("refs/tags/app/v2.0.1")
+        .expect("find dependent app tag");
+    // a strict version no longer accepts the new version
+    assert!(
+        stdout.contains(
+            "propagated from dependency library (com.example:core via pinned/build.gradle.kts)"
+        ),
+        "{stdout}"
+    );
+    repo.revparse_single("refs/tags/pinned/v4.0.1")
+        .expect("find dependent pinned tag");
+    assert_eq!(
+        fs::read_to_string(local.path().join("pinned/build.gradle.kts"))
+            .expect("read pinned build file"),
+        pinned
+            .replace("4.0.0", "4.0.1")
+            .replace("core:1.4.0!!", "core:1.5.0!!")
+    );
+    let updated_lockfile = lockfile.replace("1.4.0", "1.5.0");
+    assert_eq!(
+        fs::read_to_string(local.path().join("pinned/gradle.lockfile"))
+            .expect("read pinned lockfile"),
+        updated_lockfile
+    );
+    // a test dependency and a lockfile change without releasing the consumer, and the catalog's
+    // version still accepts the new version
+    assert!(stdout.contains("consumer: (skipped)"), "{stdout}");
+    assert!(repo.revparse_single("refs/tags/consumer/v3.0.1").is_err());
+    assert_eq!(
+        fs::read_to_string(local.path().join("consumer/build.gradle.kts"))
+            .expect("read consumer build file"),
+        consumer.replace("core:1.4.0!!", "core:1.5.0!!")
+    );
+    assert_eq!(
+        fs::read_to_string(local.path().join("consumer/gradle/libs.versions.toml"))
+            .expect("read consumer catalog"),
+        catalog
+    );
+    assert_eq!(
+        fs::read_to_string(local.path().join("consumer/gradle.lockfile"))
+            .expect("read consumer lockfile"),
+        updated_lockfile
+    );
+    assert!(
+        repo.statuses(None)
+            .expect("read statuses")
+            .iter()
+            .all(|entry| entry.status().is_empty()),
+        "the bump commit includes every change"
+    );
+}
+
+#[test]
 fn npm_dependents_only_release_when_their_range_rejects_the_new_version() {
     let library = |range: &str| format!(",\n  \"dependencies\": {{\"library\": \"{range}\"}}");
     let manifest = |name: &str, version: &str, dependencies: &str| {
