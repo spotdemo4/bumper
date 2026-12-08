@@ -76,7 +76,7 @@ Bumper always checks every discovered package for a release. Supplying paths add
 
 A dependent only releases because of a dependency when its requirement no longer accepts the new version, read by the rules of its ecosystem. Cargo requirements follow Cargo, where a bare `1.14.0` means `^1.14.0` and `^0.1.0` doesn't accept `0.2.0`. npm ranges follow npm, where a bare `1.14.0` is exact, with `^`, `~`, `=`, comparators, x-ranges, hyphen ranges and `||`. A requirement that names the old version and doesn't accept the new one, such as `=1.14.0` or `~1.14.0` for `1.15.0`, is rewritten to the new version and releases the dependent with a patch, as does one bumper can't read. A requirement that still accepts the new version, such as `^1.14.0` for `1.14.1`, only rises to it when the dependent releases anyway (from its own commits, a nested package, its group or another dependency), since it may rely on what the new version adds. Otherwise the manifest stays as it is. An npm specifier that isn't a version range, such as `file:`, `link:` or a git URL, never releases the dependent through its manifest.
 
-Lock files record exact versions, so they update every entry of a releasing package even when no manifest changes. They don't release their owner, because a lock doesn't change what users of a library resolve. The exception is a dependency on a local directory without a version requirement, such as a Cargo `path` dependency without a `version`, an npm `file:` dependency or a Gleam `path` dependency. The dependent builds against that directory, so it releases when its lock takes the new version. Dev dependencies never reach the dependent's users, so they don't count: npm `devDependencies`, Cargo `[dev-dependencies]` (which `cargo publish` removes when they have no `version`), and Gleam `[dev-dependencies]`, read from the `gleam.toml` next to the `manifest.toml`. A name that is both a dev dependency on a local directory and a range elsewhere, such as `"devDependencies": { "lib": "file:.." }` with `"peerDependencies": { "lib": "^1.4.0" }`, is decided by that range alone. Only the owner's own dependencies count: those in the `dependencies` of the owner crate's own `[[package]]` entry in a `Cargo.lock`, and those in the root entry `packages[""]` of a `package-lock.json`. The other members of a Cargo workspace in its shared `Cargo.lock`, and the dependencies of a linked package, never release the owner.
+Lock files record exact versions, so they update every entry of a releasing package even when no manifest changes. They don't release their owner, because a lock doesn't change what users of a library resolve. The exception is a dependency on a local directory without a version requirement, such as a Cargo `path` dependency without a `version`, an npm `file:` dependency or a Gleam `path` dependency. The dependent builds against that directory, so it releases when its lock takes the new version. A Gradle project dependency (`project(":core")`) releases its dependent the same way, though no file records the version; see [Gradle builds](#gradle-builds). Dev dependencies never reach the dependent's users, so they don't count: npm `devDependencies`, Cargo `[dev-dependencies]` (which `cargo publish` removes when they have no `version`), and Gleam `[dev-dependencies]`, read from the `gleam.toml` next to the `manifest.toml`. A name that is both a dev dependency on a local directory and a range elsewhere, such as `"devDependencies": { "lib": "file:.." }` with `"peerDependencies": { "lib": "^1.4.0" }`, is decided by that range alone. Only the owner's own dependencies count: those in the `dependencies` of the owner crate's own `[[package]]` entry in a `Cargo.lock`, and those in the root entry `packages[""]` of a `package-lock.json`. The other members of a Cargo workspace in its shared `Cargo.lock`, and the dependencies of a linked package, never release the owner.
 
 OpenAPI documents are version targets owned by their nearest package; they do not create package boundaries.
 
@@ -138,6 +138,28 @@ Release plan:
 Modules that require a published version keep using it, since v1 and v2 are different modules to Go. A dependent that requires the new version without a `replace` or `go.work` can't download it until the tag is pushed, so run `go mod tidy` there afterwards. The same applies whenever a release moves a module path, including a nested Go module that inherits a v2 or higher version from its ancestor, or one released with `--fixed-version`.
 
 A module in a major version subdirectory, such as `v2/go.mod` with `module example.com/lib/v2`, is tagged with its parent directory's prefix (`v2.1.0` rather than `v2/v2.1.0`), as Go expects. The parent package then ignores tags of that major version. Such a module can't move to a new major version, so a breaking change fails with an error asking you to copy it to a `v3` directory. Releases also fail when a module path names a newer major version than the release (`example.com/lib/v3` releasing `2.1.0`), or when a `gopkg.in/name.vN` path doesn't match the release.
+
+### Gradle builds
+
+A `build.gradle` or `build.gradle.kts` with a `version` makes its directory a package, and the subprojects in it without a version of their own belong to it. A project dependency, `project(":core")` or the type-safe `projects.core`, builds against that project's directory, so the dependent's published POM requires the version the project had when the dependent last released. When the package containing the project's directory releases, the package that declares the dependency releases with it, with a patch:
+
+```text
+Release plan:
+. (1.0.0 -> 1.0.1, patch)
+|-- propagated from child kotlin
+|-- kotlin (1.14.1 -> 1.15.0, minor)
+|   |-- direct minor
+|   |-- propagated from child kotlin/protovalidate
+|   |-- build.gradle.kts (1.14.1 -> 1.15.0)
+|   `-- protovalidate (1.14.1 -> 1.14.2, patch)
+|       |-- propagated from dependency kotlin (project(":core") via kotlin/protovalidate/build.gradle.kts)
+|       `-- build.gradle.kts (1.14.1 -> 1.14.2)
+`-- package.json (1.0.0 -> 1.0.1)
+```
+
+The project directories come from the build's `settings.gradle` or `settings.gradle.kts`: `include("core")` puts `:core` in `core/` next to the settings file, `include("a:b")` puts `:a:b` in `a/b/`, `includeFlat("core")` puts `:core` in `../core/`, and `project(":core").projectDir = file("libs/core")` moves it. A build file belongs to the build whose settings include its directory, or else to the build of the nearest settings file above it.
+
+A dependency on a project of the dependent's own package changes nothing. Dependencies in test configurations only reach the dependent's own tests, so they don't count either: `testImplementation`, `testCompileOnly` and `testRuntimeOnly`, those of other test suites and source sets such as `integrationTestImplementation`, a `testing` block or a Kotlin Multiplatform `commonTest` source set, and those in `buildscript`. Test fixtures (`testFixturesApi`) are published, so they count. Composite builds (`includeBuild`), versioned coordinates (`"group:name:1.2.3"` or `gradle/libs.versions.toml`) and `gradle.lockfile` entries aren't followed yet.
 
 ### Swift packages
 

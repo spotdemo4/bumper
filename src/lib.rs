@@ -1,5 +1,6 @@
 pub mod bump;
 pub mod erlang;
 pub mod go;
+pub mod gradle;
 pub mod package;
 pub mod requirement;

@@ -1416,6 +1416,88 @@ fn gleam_manifest_path_dependencies_release_the_dependent_package() {
 }
 
 #[test]
+fn gradle_project_dependencies_release_the_dependent_package() {
+    let protovalidate = concat!(
+        "version = \"1.14.1\"\n",
+        "\n",
+        "dependencies {\n",
+        "    api(project(\":core\"))\n",
+        "}\n",
+    );
+    let testkit = concat!(
+        "version = \"2.0.0\"\n",
+        "\n",
+        "dependencies {\n",
+        "    testImplementation(projects.core)\n",
+        "}\n",
+    );
+    let (local, _remote, repo) = files_fixture(
+        "gradle-project-dependencies",
+        &[
+            (
+                "package.json",
+                "{\n  \"name\": \"root\",\n  \"version\": \"1.0.0\"\n}\n",
+            ),
+            (
+                "kotlin/settings.gradle.kts",
+                "rootProject.name = \"trevrpc\"\ninclude(\"core\", \"protovalidate\", \"testkit\")\n",
+            ),
+            ("kotlin/build.gradle.kts", "version = \"1.14.1\"\n"),
+            ("kotlin/core/build.gradle.kts", "dependencies {}\n"),
+            ("kotlin/protovalidate/build.gradle.kts", protovalidate),
+            ("kotlin/testkit/build.gradle.kts", testkit),
+        ],
+    );
+    let baseline = commit_all(&repo, "chore: initialize build");
+    tag(&repo, "v1.0.0", baseline);
+    tag(&repo, "kotlin/v1.14.1", baseline);
+    tag(&repo, "kotlin/protovalidate/v1.14.1", baseline);
+    tag(&repo, "kotlin/testkit/v2.0.0", baseline);
+    fs::create_dir_all(local.path().join("kotlin/core/src")).expect("create core sources");
+    fs::write(
+        local.path().join("kotlin/core/src/Core.kt"),
+        "object Core\n",
+    )
+    .expect("write core source");
+    commit_all(&repo, "feat: add core");
+
+    let output = run_bumper(&local);
+
+    assert!(
+        output.status.success(),
+        "bumper failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(
+            "propagated from dependency kotlin (project(\":core\") via kotlin/protovalidate/build.gradle.kts)"
+        ),
+        "{stdout}"
+    );
+    repo.revparse_single("refs/tags/kotlin/v1.15.0")
+        .expect("find kotlin tag");
+    repo.revparse_single("refs/tags/kotlin/protovalidate/v1.14.2")
+        .expect("find dependent protovalidate tag");
+    assert_eq!(
+        fs::read_to_string(local.path().join("kotlin/protovalidate/build.gradle.kts"))
+            .expect("read protovalidate build file"),
+        protovalidate.replace("1.14.1", "1.14.2")
+    );
+    // a test dependency only reaches the dependent's own tests
+    assert!(
+        repo.revparse_single("refs/tags/kotlin/testkit/v2.0.1")
+            .is_err()
+    );
+    assert_eq!(
+        fs::read_to_string(local.path().join("kotlin/testkit/build.gradle.kts"))
+            .expect("read testkit build file"),
+        testkit
+    );
+}
+
+#[test]
 fn npm_dependents_only_release_when_their_range_rejects_the_new_version() {
     let library = |range: &str| format!(",\n  \"dependencies\": {{\"library\": \"{range}\"}}");
     let manifest = |name: &str, version: &str, dependencies: &str| {

@@ -11,6 +11,7 @@ use bumper::go::{
     ModuleUpdate, PathMajor, is_buf_template, is_proto, local_replacements, read_module_path,
     required_module_path, rewrite_file, split_path_major, workspace_uses,
 };
+use bumper::gradle::{Build, is_build_file, is_settings_file, project_dependencies};
 use bumper::package::{Package, package_markers, package_version};
 use git2::{Oid, Repository};
 
@@ -369,6 +370,7 @@ fn propagate_dependencies(
         dependency_files: BTreeMap::new(),
         go_files: BTreeMap::new(),
     };
+    let gradle_edges = gradle_project_dependencies(input)?;
 
     loop {
         if active_package_count(states) == 0 {
@@ -439,6 +441,27 @@ fn propagate_dependencies(
             }
         }
 
+        // a project dependency builds against the project's directory, so its owner releases
+        // whenever the project's package does, though no file records a version
+        for edge in &gradle_edges {
+            if states
+                .get(&edge.producer)
+                .and_then(PackageState::impact)
+                .is_none()
+            {
+                continue;
+            }
+            if let Some(state) = states.get_mut(&edge.consumer) {
+                let cause = state
+                    .reasons
+                    .dependencies
+                    .entry(edge.producer.clone())
+                    .or_default();
+                cause.names.insert(edge.notation.clone());
+                cause.manifests.insert(edge.manifest.clone());
+            }
+        }
+
         propagation.dependency_files = round_files;
         propagation.go_files = plan_go_rewrites(go, input.repo_root, states)?;
         propagate_descendants(states, deepest_first, parents);
@@ -450,6 +473,74 @@ fn propagate_dependencies(
     }
 
     Ok(propagation)
+}
+
+/// A Gradle project dependency of one package on the project of another.
+struct GradleEdge {
+    /// The package whose build file declares the dependency.
+    consumer: PathBuf,
+    /// The nearest package containing the project's directory.
+    producer: PathBuf,
+    /// How the build file names the project, such as `project(":core")`.
+    notation: String,
+    /// The repository-relative build file.
+    manifest: PathBuf,
+}
+
+/// The Gradle project dependencies between packages in the tracked build files, read through
+/// the builds of the tracked settings files. Dependencies on the projects of the build file's
+/// own package and dependencies in test configurations are left out.
+fn gradle_project_dependencies(input: &PlanInput<'_>) -> AppResult<Vec<GradleEdge>> {
+    let file_name = |file: &Path| {
+        file.file_name()
+            .and_then(OsStr::to_str)
+            .map(str::to_string)
+            .unwrap_or_default()
+    };
+    let builds = input
+        .tracked_files
+        .iter()
+        .filter(|file| is_settings_file(&file_name(file)))
+        .filter_map(|file| {
+            let source = fs::read_to_string(file).ok()?;
+            Some(Build::parse(file.parent()?, &source))
+        })
+        .collect::<Vec<_>>();
+    if builds.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut edges = Vec::new();
+    for file in input.tracked_files {
+        if !is_build_file(&file_name(file)) {
+            continue;
+        }
+        let Ok(source) = fs::read_to_string(file) else {
+            continue;
+        };
+        let consumer = resolve_known_package_owner(input.repo_root, file, input.known_packages)?;
+        let manifest = repository_relative(input.repo_root, file)?;
+        for dependency in project_dependencies(file, &source, &builds) {
+            // a project outside the repository belongs to no package
+            let Ok(producer) = resolve_known_package_owner(
+                input.repo_root,
+                &dependency.directory,
+                input.known_packages,
+            ) else {
+                continue;
+            };
+            if producer.path == consumer.path {
+                continue;
+            }
+            edges.push(GradleEdge {
+                consumer: consumer.path.clone(),
+                producer: producer.path.clone(),
+                notation: dependency.notation,
+                manifest: manifest.clone(),
+            });
+        }
+    }
+    Ok(edges)
 }
 
 /// A Go module in the repository.
