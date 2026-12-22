@@ -714,6 +714,55 @@ fn tracked_openapi_yaml_is_bumped_during_package_scan() {
 }
 
 #[test]
+fn tracked_claude_plugin_manifest_is_bumped_by_its_nearest_package() {
+    let local = TempDir::new("claude-plugin-local");
+    let remote = TempDir::new("claude-plugin-remote");
+    let repo = Repository::init(local.path()).expect("init repository");
+    Repository::init_bare(remote.path()).expect("init bare remote");
+    repo.remote("origin", remote.path().to_str().expect("UTF-8 remote path"))
+        .expect("add remote");
+    let manifest = local.path().join("plugin/.claude-plugin/plugin.json");
+    fs::create_dir_all(manifest.parent().expect("manifest directory"))
+        .expect("create plugin directory");
+    // an earlier release left the manifest behind
+    fs::write(
+        &manifest,
+        "{\n  \"name\": \"fixture\",\n  \"version\": \"0.9.0\",\n  \"description\": \"since 1.0.0\"\n}\n",
+    )
+    .expect("write plugin manifest");
+    let baseline = commit_all(&repo, "chore: initialize repository");
+    tag(&repo, "v1.0.0", baseline);
+    fs::write(local.path().join("plugin/hook.sh"), "true\n").expect("write release change");
+    commit_all(&repo, "fix: correct the hook");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_bumper"))
+        .current_dir(local.path())
+        .args(["--no-push"])
+        .output()
+        .expect("run bumper");
+
+    assert!(
+        output.status.success(),
+        "bumper failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("plugin.json (1.0.0 -> 1.0.1)"), "{stdout}");
+    assert_eq!(
+        fs::read_to_string(&manifest).expect("read plugin manifest"),
+        "{\n  \"name\": \"fixture\",\n  \"version\": \"1.0.1\",\n  \"description\": \"since 1.0.0\"\n}\n"
+    );
+    // the plugin directory isn't a package, so only the root gets a tag
+    let tags = repo.tag_names(None).expect("list tags");
+    assert_eq!(
+        tags.iter().flatten().flatten().collect::<Vec<_>>(),
+        ["v1.0.0", "v1.0.1"]
+    );
+    assert!(repo.statuses(None).expect("read status").is_empty());
+}
+
+#[test]
 fn erlang_application_is_a_package_marked_by_its_resource_file() {
     let local = TempDir::new("erlang-app-local");
     let remote = TempDir::new("erlang-app-remote");

@@ -403,6 +403,10 @@ fn evaluate_typed_change(
         }
         "package.json" => bump_package_json(file, new_version, write),
         "package-lock.json" => bump_package_lock_json(file, new_version, write),
+        // the name alone is too generic
+        "plugin.json" if is_in_directory(file, ".claude-plugin") => {
+            bump_claude_plugin_json(file, new_version, write)
+        }
         "build.gradle" | "build.gradle.kts" => {
             bump_gradle_build(file, old_version, new_version, write)
         }
@@ -436,6 +440,11 @@ fn evaluate_typed_change(
     }?;
 
     Ok(TypedChange::from_changed(changed))
+}
+
+/// Whether the directory that contains `file` is called `name`.
+fn is_in_directory(file: &Path, name: &str) -> bool {
+    file.parent().and_then(Path::file_name) == Some(OsStr::new(name))
 }
 
 /// The name `file` gives its package, in the ecosystem the file belongs to.
@@ -2457,6 +2466,25 @@ fn bump_package_json(file: &Path, new_version: &str, write: bool) -> AppResult<b
         &format!(r#"${{1}}"version": "{new_version}"$2"#),
         write,
     )
+}
+
+/// Updates the top-level `version` of a Claude Code plugin manifest, which is optional.
+fn bump_claude_plugin_json(file: &Path, new_version: &str, write: bool) -> AppResult<bool> {
+    let source = fs::read_to_string(file)
+        .map_err(|e| format!("failed to read '{}': {e}", file.display()))?;
+    let targets = BTreeMap::from([(vec!["version".to_string()], new_version.to_string())]);
+    let Some(replaced) = replace_json_strings(&source, &targets) else {
+        return Ok(false);
+    };
+    if replaced == source {
+        return Ok(false);
+    }
+
+    if write {
+        fs::write(file, replaced)
+            .map_err(|e| format!("failed to write '{}': {e}", file.display()))?;
+    }
+    Ok(true)
 }
 
 fn bump_gradle_build(

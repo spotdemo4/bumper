@@ -733,3 +733,111 @@ fn openapi_yaml_filename_matching_is_case_sensitive() {
         );
     }
 }
+
+fn claude_plugin_manifest(case_name: &str, source: &str) -> PathBuf {
+    let directory = temp_case_dir(case_name).join(".claude-plugin");
+    fs::create_dir_all(&directory).expect("create plugin directory");
+    let path = directory.join("plugin.json");
+    fs::write(&path, source).expect("write plugin.json");
+    path
+}
+
+#[test]
+fn claude_plugin_json_updates_only_top_level_version() {
+    // the version is stale, and nested and unrelated strings match either version
+    let original = r#"{
+  "userConfig": {
+    "version": "1.2.2",
+    "release": { "type": "string", "default": "1.2.3" }
+  },
+  "name": "fixture",
+  "version" : "1.2.2",
+  "keywords": ["1.2.3", { "version": "1.2.3" }],
+  "description": "Fixture for 1.2.3"
+}"#;
+    let path = claude_plugin_manifest("claude-plugin", original);
+
+    assert_eq!(
+        preview_typed_change(&path, "1.2.3", "1.2.4").expect("preview plugin.json bump"),
+        TypedChange::Changed
+    );
+    assert_eq!(
+        fs::read_to_string(&path).expect("read previewed plugin.json"),
+        original
+    );
+
+    assert_eq!(
+        apply_typed_change(&path, "1.2.3", "1.2.4").expect("bump plugin.json"),
+        TypedChange::Changed
+    );
+    assert_eq!(
+        fs::read_to_string(&path).expect("read plugin.json"),
+        original.replace(r#""version" : "1.2.2""#, r#""version" : "1.2.4""#)
+    );
+}
+
+#[test]
+fn claude_plugin_json_supports_one_line_and_crlf() {
+    let cases = [
+        (
+            "{\"name\":\"fixture\",\"version\":\"1.2.3\"}\n",
+            "{\"name\":\"fixture\",\"version\":\"1.2.4\"}\n",
+        ),
+        (
+            "{\r\n\t\"version\": \"1.2.3\"\r\n}\r\n",
+            "{\r\n\t\"version\": \"1.2.4\"\r\n}\r\n",
+        ),
+    ];
+
+    for (original, expected) in cases {
+        let path = claude_plugin_manifest("claude-plugin-styles", original);
+        assert_eq!(
+            apply_typed_change(&path, "1.2.3", "1.2.4").expect("bump plugin.json"),
+            TypedChange::Changed
+        );
+        assert_eq!(
+            fs::read_to_string(&path).expect("read plugin.json"),
+            expected
+        );
+    }
+}
+
+#[test]
+fn claude_plugin_json_without_a_version_to_bump_stays() {
+    let cases = [
+        r#"{ "name": "fixture", "description": "Fixture for 1.2.3" }"#,
+        r#"{ "name": "fixture", "userConfig": { "version": "1.2.3" } }"#,
+        r#"{ "name": "fixture", "version": "1.2.4" }"#,
+        r#"{ "name": "fixture", "version": null }"#,
+        r#"{ "name": "fixture", "version": "1.2.3""#,
+    ];
+
+    for source in cases {
+        let path = claude_plugin_manifest("claude-plugin-unchanged", source);
+        assert_eq!(
+            apply_typed_change(&path, "1.2.3", "1.2.4").expect("evaluate plugin.json"),
+            TypedChange::Unchanged,
+            "{source} should remain unchanged"
+        );
+        assert_eq!(fs::read_to_string(&path).expect("read plugin.json"), source);
+    }
+}
+
+#[test]
+fn plugin_json_is_only_handled_directly_inside_claude_plugin() {
+    let dir = temp_case_dir("claude-plugin-names");
+
+    for name in [
+        "plugin.json",
+        "claude-plugin/plugin.json",
+        ".claude-plugin/nested/plugin.json",
+        ".claude-plugin/other.json",
+    ] {
+        assert_eq!(
+            apply_typed_change(&dir.join(name), "1.2.3", "1.2.4")
+                .expect("evaluate nonmatching path"),
+            TypedChange::Unhandled,
+            "{name} should be unhandled"
+        );
+    }
+}
