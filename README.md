@@ -29,7 +29,7 @@ Before changing files, bumper reports selected packages without impactful change
 
 ```text
 Release plan:
-. (1.4.0 -> 1.4.0, patch)
+. (1.5.0 -> 1.5.0, patch)
 |-- propagated from child packages/library
 `-- packages
     |-- app (3.0.0 -> 3.0.1, patch)
@@ -76,7 +76,7 @@ Bumper always checks every discovered package for a release. Supplying paths add
 
 A dependent only releases because of a dependency when its requirement no longer accepts the new version, read by the rules of its ecosystem. Cargo requirements follow Cargo, where a bare `1.14.0` means `^1.14.0` and `^0.1.0` doesn't accept `0.2.0`. npm ranges follow npm, where a bare `1.14.0` is exact, with `^`, `~`, `=`, comparators, x-ranges, hyphen ranges and `||`. Gradle versions follow Gradle, where a bare `1.14.0` is a minimum that accepts every newer version; see [Gradle builds](#gradle-builds). A requirement that doesn't accept the new version is updated to accept it, and releases the dependent with a patch. Where it names the old version as a whole version (`1.14.0` doesn't name `11.14.0` or `1.14.0.1`), as `=1.14.0` and `~1.14.0` do for `1.15.0`, that becomes the new version. Otherwise each version in it moves by its role, at its own precision: one that names the old release line, alone or as a lower bound, moves to the new line, so `~1.14`, `1.14.x` and `=1.14` become `~1.15`, `1.15.x` and `=1.15`, and `^0.4` becomes `^0.5` for `0.5.0`; and an upper bound that excludes the new version moves to the next boundary above it, so `>=1.14.0 <1.15` becomes `>=1.15.0 <1.16` and `>=1.0.0 <1.15.0` becomes `>=1.0.0 <1.16.0`. A requirement bumper can't read is rewritten where it names the old version. One it can't update, such as a stale `=1.13.0` or a pre-release, stays as it is and doesn't release the dependent, and the release plan warns about it (`warning: packages/app/package.json requires library 1.13.0, which doesn't accept 1.15.0, and bumper can't update it`). A requirement that still accepts the new version, such as `^1.14.0` for `1.14.1`, only rises to it when the dependent releases anyway (from its own commits, a nested package, its group or another dependency), since it may rely on what the new version adds. Otherwise the manifest stays as it is. An npm specifier that isn't a version range, such as `file:`, `link:` or a git URL, never releases the dependent through its manifest.
 
-Lock files record exact versions, so they update every local entry of a releasing package even when no manifest changes. They don't release their owner, because a lock doesn't change what users of a library resolve. The exception is a dependency on a local directory without a version requirement, such as a Cargo `path` dependency without a `version`, an npm `file:` dependency or a Gleam `path` dependency. The dependent builds against that directory, so it releases when its lock takes the new version. A Gradle project dependency (`project(":core")`) releases its dependent the same way, though no file records the version; see [Gradle builds](#gradle-builds). Dev dependencies never reach the dependent's users, so they don't count: npm `devDependencies`, Cargo `[dev-dependencies]` (which `cargo publish` removes when they have no `version`), and Gleam `[dev-dependencies]`, read from the `gleam.toml` next to the `manifest.toml`. A name that is both a dev dependency on a local directory and a range elsewhere, such as `"devDependencies": { "lib": "file:.." }` with `"peerDependencies": { "lib": "^1.4.0" }`, is decided by that range alone. Only the owner's own dependencies count: those in the `dependencies` of the owner crate's own `[[package]]` entry in a `Cargo.lock`, and those in the root entry `packages[""]` of a `package-lock.json`. The other members of a Cargo workspace in its shared `Cargo.lock`, and the dependencies of a linked package, never release the owner.
+Lock files record exact versions, so they update every local entry of a releasing package even when no manifest changes. They don't release their owner, because a lock doesn't change what users of a library resolve. The exception is a dependency on a local directory without a version requirement, such as a Cargo `path` dependency without a `version`, an npm `file:` dependency or a Gleam `path` dependency. The dependent builds against that directory, so it releases when its lock takes the new version. A Gradle project dependency (`project(":core")`) releases its dependent the same way, though no file records the version; see [Gradle builds](#gradle-builds). Dev dependencies never reach the dependent's users, so they don't count: npm `devDependencies`, Cargo `[dev-dependencies]` (which `cargo publish` removes when they have no `version`), and Gleam `[dev-dependencies]`, read from the `gleam.toml` next to the `manifest.toml`. A name that is both a dev dependency on a local directory and a range elsewhere, such as `"devDependencies": { "lib": "file:.." }` with `"peerDependencies": { "lib": "^1.5.0" }`, is decided by that range alone. Only the owner's own dependencies count: those in the `dependencies` of the owner crate's own `[[package]]` entry in a `Cargo.lock`, and those in the root entry `packages[""]` of a `package-lock.json`. The other members of a Cargo workspace in its shared `Cargo.lock`, and the dependencies of a linked package, never release the owner.
 
 OpenAPI documents and Claude Code plugin manifests (`.claude-plugin/plugin.json`) are version targets owned by their nearest package; they do not create package boundaries. A plugin manifest without a `version` stays without one.
 
@@ -100,21 +100,21 @@ When a package stream has no tag yet, bumper uses the version in its package man
 
 ### Go modules
 
-When a Go module releases, the other Go modules in the repository that release too and build against its local copy, through a `replace` directive pointing at its directory or the repository's `go.work`, require the new version (`require example.com/lib v1.4.0`), and so does a versioned `replace` of it. Their published `go.mod` then never requires an older version than the one they were built against. A `require` is a minimum, which the new version always meets, so it doesn't release a module on its own: a dependent module with no other reason to release keeps its `go.mod` as it is.
+When a Go module releases, the other Go modules in the repository that release too and build against its local copy, through a `replace` directive pointing at its directory or the repository's `go.work`, require the new version (`require example.com/lib v1.5.0`), and so does a versioned `replace` of it. Their published `go.mod` then never requires an older version than the one they were built against. A `require` is a minimum, which the new version always meets, so it doesn't release a module on its own: a dependent module with no other reason to release keeps its `go.mod` as it is.
 
 ```text
 Release plan:
-. (1.3.2 -> 1.4.0, minor)
+. (1.3.2 -> 1.5.0, minor)
 |-- direct minor
 |-- propagated from child otel
 `-- otel (1.3.2 -> 1.3.3, patch)
     |-- direct patch
-    `-- go.mod (example.com/lib 1.3.2 -> 1.4.0)
+    `-- go.mod (example.com/lib 1.3.2 -> 1.5.0)
 ```
 
 The `require` names the new version before its tag exists. Go never downloads a module replaced with a local directory, so the dependent still builds and its `go.sum` stays the same. Modules that require a published version without a `replace` or `go.work` keep it.
 
-Go puts the major version of a module at v2 or above into its module path (`example.com/lib/v2`), and ignores tags whose major version doesn't match the path. When a Go module releases at a major version its path doesn't allow, such as `example.com/lib` going from `1.4.0` to `2.0.0`, bumper moves the module to the new path:
+Go puts the major version of a module at v2 or above into its module path (`example.com/lib/v2`), and ignores tags whose major version doesn't match the path. When a Go module releases at a major version its path doesn't allow, such as `example.com/lib` going from `1.5.0` to `2.0.0`, bumper moves the module to the new path:
 
 - its `go.mod` `module` directive becomes `example.com/lib/v2`
 - import declarations of its packages (`example.com/lib`, `example.com/lib/internal/text`) move to the new path in its `.go` files, except in `testdata` and in directories the go command ignores
@@ -125,7 +125,7 @@ Those dependent modules release with a patch, and the release plan lists every r
 
 ```text
 Release plan:
-. (1.4.0 -> 2.0.0, major)
+. (1.5.0 -> 2.0.0, major)
 |-- direct major
 |-- propagated from child tools
 |-- go.mod (example.com/lib -> example.com/lib/v2)
@@ -165,9 +165,9 @@ A Gradle package is also named after the Maven coordinates `group:name` of the p
 
 A build that includes another with `includeBuild("../library")` in its settings (outside `pluginManagement`) builds against the included build's projects instead of their published versions: Gradle substitutes a dependency on the coordinates of one of those projects, or on a module that the build's `dependencySubstitution` block substitutes with one of them. Such a dependency, written as `"com.example:core"` with or without a version, in map notation (`group = "com.example", name = "core"`), or as a library or bundle of the build's `gradle/libs.versions.toml` (`libs.library.core`), releases its dependent like a project dependency, and the release plan names it (`propagated from dependency library (com.example:core via app/build.gradle.kts)`).
 
-Versions of the coordinates of a releasing package follow Gradle's rules wherever they appear: in dependency notation (`"com.example:core:1.4.0"`), in map notation (`version = "1.4.0"`), in a rich version block (`version { strictly("1.4.0") }`), and in a version catalog's `[libraries]`, or its `[versions]` when every library and plugin that references the version is a releasing package with the same bump. A bare version or `require` is a minimum that Gradle's conflict resolution lets rise, so it accepts every newer version and only rises when the dependent releases anyway, like a Cargo caret requirement. A range such as `[1.4,1.5)` accepts the versions in it, a prefix such as `1.4.+` those that start with it, `strictly` and a version ending in `!!` (`1.4.0!!`) only their own version or range, and `prefer` any version. Gradle orders versions part by part, with `1.4` before `1.4.0` and `1.4.0-rc1` before `1.4.0`, and an exclusive upper bound also excludes the versions that start with it, so `[1.0,2.0)` doesn't accept `2.0.0-rc1`. A version that no longer accepts the new version is updated as for Cargo and npm, so for `1.5.0` after `1.4.2`, `1.4.2!!` becomes `1.5.0!!`, `1.4.+` becomes `1.5.+`, and `[1.4,1.5)` becomes `[1.5,1.6)`. It releases the dependent with a patch, unless it's in a test configuration, which only reaches the dependent's own tests. A partial exact version such as `1.4!!` or `strictly("1.4")` never matches a release like `1.4.0`, so it can't be updated, and the release plan warns about it. A version catalog doesn't say which configurations use a library, so its versions always release the package that owns it.
+Versions of the coordinates of a releasing package follow Gradle's rules wherever they appear: in dependency notation (`"com.example:core:1.5.0"`), in map notation (`version = "1.5.0"`), in a rich version block (`version { strictly("1.5.0") }`), and in a version catalog's `[libraries]`, or its `[versions]` when every library and plugin that references the version is a releasing package with the same bump. A bare version or `require` is a minimum that Gradle's conflict resolution lets rise, so it accepts every newer version and only rises when the dependent releases anyway, like a Cargo caret requirement. A range such as `[1.4,1.5)` accepts the versions in it, a prefix such as `1.4.+` those that start with it, `strictly` and a version ending in `!!` (`1.5.0!!`) only their own version or range, and `prefer` any version. Gradle orders versions part by part, with `1.4` before `1.5.0` and `1.5.0-rc1` before `1.5.0`, and an exclusive upper bound also excludes the versions that start with it, so `[1.0,2.0)` doesn't accept `2.0.0-rc1`. A version that no longer accepts the new version is updated as for Cargo and npm, so for `1.5.0` after `1.4.2`, `1.4.2!!` becomes `1.5.0!!`, `1.4.+` becomes `1.5.+`, and `[1.4,1.5)` becomes `[1.5,1.6)`. It releases the dependent with a patch, unless it's in a test configuration, which only reaches the dependent's own tests. A partial exact version such as `1.4!!` or `strictly("1.4")` never matches a release like `1.5.0`, so it can't be updated, and the release plan warns about it. A version catalog doesn't say which configurations use a library, so its versions always release the package that owns it.
 
-Gradle lockfiles (`gradle.lockfile`, `settings-gradle.lockfile` and `buildscript-gradle.lockfile`) take the new version of every entry (`com.example:core:1.4.0=compileClasspath`) of a releasing package without releasing their owner, like `Cargo.lock`. Gradle doesn't lock project dependencies or the projects of included builds, so they don't appear there.
+Gradle lockfiles (`gradle.lockfile`, `settings-gradle.lockfile` and `buildscript-gradle.lockfile`) take the new version of every entry (`com.example:core:1.5.0=compileClasspath`) of a releasing package without releasing their owner, like `Cargo.lock`. Gradle doesn't lock project dependencies or the projects of included builds, so they don't appear there.
 
 ### Swift packages
 
@@ -196,7 +196,7 @@ When any member of a group releases, whether from its own commits, forcing, a ne
 
 ```text
 Release plan:
-. (1.4.0 -> 1.4.0, patch)
+. (1.5.0 -> 1.5.0, patch)
 |-- propagated from child packages/app
 |-- propagated from child packages/library
 `-- packages
@@ -221,9 +221,9 @@ Packages keep their own release-history boundaries, so commits are never counted
 
 ```text
 Release plan:
-. (1.4.0 -> 3.1.0, minor)
+. (1.5.0 -> 3.1.0, minor)
 |-- fixed version (minor from packages/library)
-|-- package.json (1.4.0 -> 3.1.0)
+|-- package.json (1.5.0 -> 3.1.0)
 `-- packages
     |-- app (2.0.0 -> 3.1.0, minor)
     |   |-- fixed version (minor from packages/library)
@@ -243,7 +243,7 @@ Most of the popular actions are antagonistic about making _any_ changes to the s
 
 ```yaml
 - name: Bump
-  uses: spotdemo4/bumper@v1.4.0
+  uses: spotdemo4/bumper@v1.5.0
   with:
     commit: true # commit changes after bumping, default true
     push: true # push changes after bumping, default true
@@ -318,7 +318,7 @@ docker run -it \
   -w /app \
   -v "$(pwd):/app" \
   -v "$HOME/.ssh:/root/.ssh" \
-  ghcr.io/spotdemo4/bumper:1.4.0
+  ghcr.io/spotdemo4/bumper:1.5.0
 ```
 
 ### Downloads
