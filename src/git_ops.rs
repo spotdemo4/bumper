@@ -75,7 +75,7 @@ pub fn latest_tag_or_none(
     let mut release_tags: HashMap<Oid, Vec<(String, Version)>> = HashMap::new();
 
     for maybe_name in &tags {
-        let Ok(Some(name)) = maybe_name else {
+        let Ok(name) = maybe_name else {
             continue;
         };
 
@@ -681,7 +681,6 @@ pub fn git_fetch(repo: &Repository) -> AppResult<()> {
     let remotes: Vec<String> = remotes_array
         .iter()
         .filter_map(Result::ok)
-        .flatten()
         .map(str::to_string)
         .collect();
     for name in remotes {
@@ -713,7 +712,8 @@ fn fetch_from_remote(repo_path: &Path, name: &str) -> AppResult<()> {
     let headers = configured_http_extra_headers(&repo, remote.url().ok());
     if !headers.is_empty() {
         let header_refs: Vec<&str> = headers.iter().map(String::as_str).collect();
-        opts.custom_headers(&header_refs);
+        opts.custom_headers(&header_refs)
+            .map_err(|e| format!("invalid http.extraHeader for '{name}': {e}"))?;
     }
     opts.remote_callbacks(make_remote_callbacks(&repo));
     opts.download_tags(git2::AutotagOption::All);
@@ -745,7 +745,9 @@ pub fn git_push(repo: &Repository, branch: &str, tags: &[String]) -> AppResult<(
     let mut push_options = git2::PushOptions::new();
     if !headers.is_empty() {
         let header_refs: Vec<&str> = headers.iter().map(String::as_str).collect();
-        push_options.custom_headers(&header_refs);
+        push_options
+            .custom_headers(&header_refs)
+            .map_err(|e| format!("invalid http.extraHeader for 'origin': {e}"))?;
     }
     push_options.remote_callbacks(callbacks);
 

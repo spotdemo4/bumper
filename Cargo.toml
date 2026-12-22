@@ -175,7 +175,7 @@ as_conversions = "warn"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-git2 = { version = "0.21.0", features = ["https", "ssh"] }
+git2 = { version = "0.22.0", features = ["https", "ssh"] }
 inquire = { version = "0.9", default-features = false, features = ["crossterm"] }
 regex = "1"
 semver = "1"
