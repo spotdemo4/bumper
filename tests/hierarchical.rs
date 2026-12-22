@@ -756,7 +756,7 @@ fn tracked_claude_plugin_manifest_is_bumped_by_its_nearest_package() {
     // the plugin directory isn't a package, so only the root gets a tag
     let tags = repo.tag_names(None).expect("list tags");
     assert_eq!(
-        tags.iter().flatten().flatten().collect::<Vec<_>>(),
+        tags.iter().flatten().collect::<Vec<_>>(),
         ["v1.0.0", "v1.0.1"]
     );
     assert!(repo.statuses(None).expect("read status").is_empty());
