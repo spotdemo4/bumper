@@ -241,8 +241,7 @@ impl PreviewRenderer<'_> {
             .plan
             .releases
             .get(path)
-            .map(release_reason_labels)
-            .unwrap_or_default();
+            .map_or_default(release_reason_labels);
         // entries left to render, the last one gets the closing connector
         let mut remaining = reasons.len().saturating_add(node.children.len());
         let package_color = nearest_package_color(path, &self.package_colors);

@@ -342,9 +342,9 @@ impl Gradle {
             }
             let modules = match &reference.target {
                 Target::Module(module) => vec![module.clone()],
-                Target::Catalog(accessor) => catalog
-                    .map(|catalog| catalog.modules(accessor))
-                    .unwrap_or_default(),
+                Target::Catalog(accessor) => {
+                    catalog.map_or_default(|catalog| catalog.modules(accessor))
+                }
                 Target::Path(_) | Target::Accessor(_) => continue,
             };
             for module in modules {
@@ -569,19 +569,18 @@ impl Catalog {
         let libraries = doc
             .get("libraries")
             .and_then(toml_edit::Item::as_table_like)
-            .map(|libraries| {
+            .map_or_default(|libraries| {
                 libraries
                     .iter()
                     .filter_map(|(alias, library)| {
                         Some((catalog_accessor(alias), catalog_module(library)?))
                     })
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         let bundles = doc
             .get("bundles")
             .and_then(toml_edit::Item::as_table_like)
-            .map(|bundles| {
+            .map_or_default(|bundles| {
                 bundles
                     .iter()
                     .filter_map(|(alias, bundle)| {
@@ -593,8 +592,7 @@ impl Catalog {
                         Some((catalog_accessor(alias), aliases))
                     })
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         Some(Self { libraries, bundles })
     }
 

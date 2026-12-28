@@ -760,8 +760,7 @@ fn go_repository(input: &PlanInput<'_>) -> GoRepository {
     let go_work = input.repo_root.join("go.work");
     let workspace = if input.tracked_paths.contains(&go_work) {
         fs::read_to_string(&go_work)
-            .map(|source| workspace_uses(&source))
-            .unwrap_or_default()
+            .map_or_default(|source| workspace_uses(&source))
             .into_iter()
             .filter_map(|directory| fs::canonicalize(input.repo_root.join(directory)).ok())
             .collect()
@@ -1306,11 +1305,7 @@ pub fn nearest_parent<'a>(path: &Path, package_paths: &'a [PathBuf]) -> Option<&
 fn tag_stream(package: &Package, known_packages: &BTreeMap<PathBuf, Package>) -> TagStream {
     if let Some(major) = go_major_subdirectory(package) {
         return TagStream {
-            scope: package
-                .path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_default(),
+            scope: package.path.parent().map_or_default(Path::to_path_buf),
             majors: MajorFilter::Only(major),
         };
     }

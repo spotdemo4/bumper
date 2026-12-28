@@ -578,8 +578,7 @@ fn transform_dependency_file(
     // a dependency name only matches packages of the same ecosystem
     let bumped = format
         .ecosystem()
-        .map(|ecosystem| bumps.named_in(ecosystem))
-        .unwrap_or_default();
+        .map_or_default(|ecosystem| bumps.named_in(ecosystem));
     let transformed = match format {
         DependencyFormat::PackageJson => {
             transform_package_json_dependencies(&source, &bumped, bumps.raises(file))
@@ -600,8 +599,7 @@ fn transform_dependency_file(
             let manifest = file.with_file_name("Cargo.toml");
             let owner = package_name_for_file(file).map(|name| name.name);
             let path_dependencies = fs::read_to_string(&manifest)
-                .map(|source| cargo_path_dependencies(&source))
-                .unwrap_or_default();
+                .map_or_default(|source| cargo_path_dependencies(&source));
             transform_cargo_lock_dependencies(
                 &source,
                 &bumped,
@@ -1361,14 +1359,12 @@ fn transform_cargo_lock_dependencies(
     owner: Option<(&str, &BTreeSet<String>)>,
 ) -> Option<DependencyTransform> {
     let mut segments = lock_segments(source);
-    let releasing_names = owner
-        .map(|(owner, path_dependencies)| {
-            cargo_lock_dependencies_of(&segments, owner)
-                .intersection(path_dependencies)
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
+    let releasing_names = owner.map_or_default(|(owner, path_dependencies)| {
+        cargo_lock_dependencies_of(&segments, owner)
+            .intersection(path_dependencies)
+            .cloned()
+            .collect()
+    });
 
     // A package with a `source` comes from a registry or git, and only those without one are
     // local crates, which may share their name with one from a registry.
@@ -1529,13 +1525,12 @@ fn gleam_dependencies(source: &str) -> Option<BTreeSet<String>> {
     Some(
         doc.get("dependencies")
             .and_then(toml_edit::Item::as_table_like)
-            .map(|dependencies| {
+            .map_or_default(|dependencies| {
                 dependencies
                     .iter()
                     .map(|(name, _)| name.to_string())
                     .collect()
-            })
-            .unwrap_or_default(),
+            }),
     )
 }
 

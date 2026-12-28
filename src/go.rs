@@ -326,7 +326,7 @@ pub fn rewrite_proto(
             continue;
         };
         let quote = option.quote;
-        let name = name.map(|name| format!(";{name}")).unwrap_or_default();
+        let name = name.map_or_default(|name| format!(";{name}"));
         edits.push((option.range, format!("{quote}{path}{name}{quote}")));
         changed.insert(update.old_path.clone());
     }
