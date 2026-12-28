@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::erlang::{app_src_version_range, is_app_src_name};
 use crate::gradle::{self, VersionKind, catalog_module, module_coordinates};
+use crate::nim::{is_nimble_name, nimble_version_range};
 use crate::requirement::{
     cargo_accepts, gradle_accepts, gradle_strictly_accepts, is_npm_local, npm_accepts,
     shift_requirement,
@@ -428,10 +429,15 @@ fn evaluate_typed_change(
         // these formats have no version to update, and their dependency versions
         // mustn't be replaced literally
         "go.mod" | "Package.swift" => Ok(false),
-        _ if is_app_src_name(name) => bump_app_src(file, new_version, write),
+        _ if is_app_src_name(name) => {
+            bump_version_range(file, app_src_version_range, new_version, write)
+        }
+        _ if is_nimble_name(name) => {
+            bump_version_range(file, nimble_version_range, new_version, write)
+        }
         // case-sensitive, as documented
         _ if name.starts_with("openapi") && file.extension() == Some(OsStr::new("yaml")) => {
-            bump_openapi_yaml(file, new_version, write)
+            bump_version_range(file, find_openapi_version_range, new_version, write)
         }
         _ if file.extension() == Some(OsStr::new("nix")) => {
             bump_nix_version(file, old_version, new_version, write)
@@ -2113,29 +2119,16 @@ fn replace_line_value(file: &Path, key: &str, new_version: &str, write: bool) ->
     )
 }
 
-fn bump_openapi_yaml(file: &Path, new_version: &str, write: bool) -> AppResult<bool> {
+/// Replaces the version at the range `find_version` returns for the source of `file`.
+fn bump_version_range(
+    file: &Path,
+    find_version: fn(&str) -> Option<Range<usize>>,
+    new_version: &str,
+    write: bool,
+) -> AppResult<bool> {
     let source = fs::read_to_string(file)
         .map_err(|e| format!("failed to read '{}': {e}", file.display()))?;
-    let Some(range) = find_openapi_version_range(&source) else {
-        return Ok(false);
-    };
-    if source.get(range.clone()) == Some(new_version) {
-        return Ok(false);
-    }
-
-    let mut replaced = source;
-    replaced.replace_range(range, new_version);
-    if write {
-        fs::write(file, replaced)
-            .map_err(|e| format!("failed to write '{}': {e}", file.display()))?;
-    }
-    Ok(true)
-}
-
-fn bump_app_src(file: &Path, new_version: &str, write: bool) -> AppResult<bool> {
-    let source = fs::read_to_string(file)
-        .map_err(|e| format!("failed to read '{}': {e}", file.display()))?;
-    let Some(range) = app_src_version_range(&source) else {
+    let Some(range) = find_version(&source) else {
         return Ok(false);
     };
     if source.get(range.clone()) == Some(new_version) {

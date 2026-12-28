@@ -375,6 +375,21 @@ fn erlang_case_updates_app_src_file() {
 }
 
 #[test]
+fn nim_case_updates_only_the_version_of_the_nimble_file() {
+    let dir = copy_fixture("nim");
+    let manifest = dir.join("nim_template.nimble");
+    let original = fs::read_to_string(&manifest).expect("read nimble file");
+
+    apply_typed_change(&manifest, "0.21.1", "0.21.2").expect("bump nimble file");
+
+    // the requirement `results == 0.21.1` must not be mistaken for the package version
+    assert_eq!(
+        fs::read_to_string(manifest).expect("read nimble file"),
+        original.replace("= \"0.21.1\"", "= \"0.21.2\"")
+    );
+}
+
+#[test]
 fn swift_case_leaves_versionless_manifest_alone() {
     let dir = copy_fixture("swift");
     let manifest = dir.join("Package.swift");

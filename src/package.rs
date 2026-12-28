@@ -1,5 +1,6 @@
 use std::fs;
 use std::io;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value as JsonValue;
@@ -7,6 +8,7 @@ use toml_edit::{DocumentMut, Table};
 
 use crate::erlang::{app_src_version_range, is_app_src_name, is_app_src_path};
 use crate::go::read_module_path;
+use crate::nim::{is_nimble_name, nimble_version_range};
 
 /// A package directory within a repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,29 +46,37 @@ pub fn is_versioned_package(directory: impl AsRef<Path>) -> bool {
 /// Returns the valid package markers of `directory`, in the order their
 /// versions take precedence.
 ///
-/// Erlang/OTP applications are marked by `src/<app>.app.src`, so their marker
-/// lives below the package directory.
+/// Nimble packages are marked by `<package>.nimble`. Erlang/OTP applications
+/// are marked by `src/<app>.app.src`, so their marker lives below the package
+/// directory.
 pub fn package_markers(directory: impl AsRef<Path>) -> Vec<PathBuf> {
     let directory = directory.as_ref();
     let mut markers = MARKER_NAMES
         .iter()
         .map(|name| directory.join(name))
         .collect::<Vec<_>>();
-    if let Ok(entries) = fs::read_dir(directory.join("src")) {
-        let mut app_srcs = entries
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(is_app_src_name)
-            })
-            .collect::<Vec<_>>();
-        app_srcs.sort();
-        markers.extend(app_srcs);
-    }
+    markers.extend(files_named(directory, is_nimble_name));
+    markers.extend(files_named(&directory.join("src"), is_app_src_name));
     markers.retain(|path| is_package_marker(path));
     markers
+}
+
+/// Returns the sorted paths in `directory` whose file names `matches` accepts.
+fn files_named(directory: &Path, matches: fn(&str) -> bool) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    let mut files = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(matches)
+        })
+        .collect::<Vec<_>>();
+    files.sort();
+    files
 }
 
 /// Returns the package directory that a valid package `marker` defines.
@@ -95,7 +105,8 @@ pub fn package_version(directory: impl AsRef<Path>) -> Option<String> {
             Some("build.zig.zon") => zig_version(&path),
             Some("CMakeLists.txt") => cmake_version(&path),
             Some("build.gradle" | "build.gradle.kts") => gradle_version(&path),
-            Some(name) if is_app_src_name(name) => app_src_version(&path),
+            Some(name) if is_nimble_name(name) => version_at(&path, nimble_version_range),
+            Some(name) if is_app_src_name(name) => version_at(&path, app_src_version_range),
             // go.mod and Package.swift have no version, and `is_package_marker` accepts no
             // other names
             _ => None,
@@ -126,7 +137,12 @@ pub fn is_package_marker(path: impl AsRef<Path>) -> bool {
         Some("build.gradle" | "build.gradle.kts") => is_gradle(path),
         Some("go.mod") => is_go_mod(path),
         Some("Package.swift") => is_swift_package(path),
-        Some(_) if is_app_src_path(path) => is_app_src(path),
+        Some(name) if is_nimble_name(name) => {
+            nonempty(version_at(path, nimble_version_range).as_deref())
+        }
+        Some(_) if is_app_src_path(path) => {
+            nonempty(version_at(path, app_src_version_range).as_deref())
+        }
         _ => false,
     }
 }
@@ -514,15 +530,10 @@ fn has_swift_package_initializer(source: &str) -> bool {
     })
 }
 
-fn is_app_src(path: &Path) -> bool {
-    nonempty(app_src_version(path).as_deref())
-}
-
-fn app_src_version(path: &Path) -> Option<String> {
+/// Reads the version at the range `find_version` returns for the source of `path`.
+fn version_at(path: &Path, find_version: fn(&str) -> Option<Range<usize>>) -> Option<String> {
     let source = read(path)?;
-    source
-        .get(app_src_version_range(&source)?)
-        .map(str::to_string)
+    source.get(find_version(&source)?).map(str::to_string)
 }
 
 #[cfg(test)]
@@ -680,6 +691,31 @@ mod tests {
         assert_eq!(marker_package_directory(&marker), Some(app.as_path()));
         assert!(!is_versioned_package(temp.path().join("apps/my_app/src")));
         for directory in [misplaced, git_version] {
+            assert!(!is_versioned_package(directory));
+        }
+    }
+
+    #[test]
+    fn recognizes_nimble_packages_by_their_manifest() {
+        let temp = TempDir::new();
+        let package = temp.mkdir("nim");
+        let marker = temp.write(
+            "nim/demo.nimble",
+            "version       = \"1.2.3\"\nauthor        = \"me\"\n\nrequires \"nim >= 2.0.0\"\n",
+        );
+        let computed_version = temp.mkdir("computed-version");
+        temp.write(
+            "computed-version/demo.nimble",
+            "version = readVersion()\nauthor = \"me\"\n",
+        );
+        let unnamed = temp.mkdir("unnamed");
+        temp.write("unnamed/.nimble", "version = \"1.2.3\"\n");
+
+        assert!(is_versioned_package(&package));
+        assert_eq!(package_version(&package).as_deref(), Some("1.2.3"));
+        assert_eq!(package_markers(&package), std::slice::from_ref(&marker));
+        assert_eq!(marker_package_directory(&marker), Some(package.as_path()));
+        for directory in [computed_version, unnamed] {
             assert!(!is_versioned_package(directory));
         }
     }

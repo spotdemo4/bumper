@@ -827,6 +827,60 @@ fn erlang_application_is_a_package_marked_by_its_resource_file() {
 }
 
 #[test]
+fn nimble_package_is_marked_by_its_manifest() {
+    let local = TempDir::new("nimble-package-local");
+    let remote = TempDir::new("nimble-package-remote");
+    let repo = Repository::init(local.path()).expect("init repository");
+    Repository::init_bare(remote.path()).expect("init bare remote");
+    repo.remote("origin", remote.path().to_str().expect("UTF-8 remote path"))
+        .expect("add remote");
+    fs::create_dir_all(local.path().join("packages/demo/src")).expect("create package");
+    let manifest = local.path().join("packages/demo/demo.nimble");
+    let original = concat!(
+        "version       = \"1.11.1\"\n",
+        "author        = \"me\"\n",
+        "\n",
+        "requires \"nim >= 2.0.0\", \"other == 1.11.1\"\n",
+    );
+    fs::write(&manifest, original).expect("write manifest");
+    let baseline = commit_all(&repo, "chore: initialize packages");
+    tag(&repo, "v1.0.0", baseline);
+    fs::write(
+        local.path().join("packages/demo/src/demo.nim"),
+        "echo \"demo\"\n",
+    )
+    .expect("write module");
+    commit_all(&repo, "feat: add module");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_bumper"))
+        .current_dir(local.path())
+        .args(["--no-push"])
+        .output()
+        .expect("run bumper");
+
+    assert!(
+        output.status.success(),
+        "bumper failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("demo.nimble (1.11.1 -> 1.12.0)"),
+        "{stdout}"
+    );
+    repo.revparse_single("refs/tags/packages/demo/v1.12.0")
+        .expect("find package tag");
+    repo.revparse_single("refs/tags/v1.0.1")
+        .expect("find propagated root tag");
+    assert_eq!(
+        fs::read_to_string(manifest).expect("read manifest"),
+        original.replace("= \"1.11.1\"", "= \"1.12.0\"")
+    );
+    assert!(repo.statuses(None).expect("read status").is_empty());
+}
+
+#[test]
 fn ignored_directory_changes_do_not_trigger_or_receive_a_release() {
     let local = TempDir::new("ignored-directory-local");
     let remote = TempDir::new("ignored-directory-remote");
