@@ -19,11 +19,9 @@
       }
     },
     "oxfmt": {
-      "initialization_options": {
-        "settings": {
-          "fmt.configPath": null,
-          "run": "onSave"
-        }
+      "binary": {
+        "path": "oxfmt",
+        "arguments": ["--lsp"]
       }
     }
   },

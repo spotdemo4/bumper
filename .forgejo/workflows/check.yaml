@@ -13,10 +13,13 @@ concurrency:
 # yaml-language-server-disable is not allowed
 enable-openid-connect: true
 
+# Fail a hung job well before Forgejo's 3-hour limit. The longest check so far
+# took about 75 minutes.
 jobs:
   check:
     # zizmor: ignore[excessive-permissions]
     runs-on: ubuntu-26.04
+    timeout-minutes: 150
     steps:
       - name: Initialize
         uses: spotdemo4/nix-init@41cacdffdb2a65db20e461866dd39267c64cd346 # v1.89.0
