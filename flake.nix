@@ -129,7 +129,18 @@
 
               buildInputs = with pkgs; [
                 libgcc
-                openssl
+                # link openssl statically when cross-compiling to macOS, as Macs don't have the
+                # nix store's dylibs. The build platform's removeReferencesTo doesn't need ld64,
+                # which can't be built on Linux
+                (
+                  if stdenv.hostPlatform.isDarwin && stdenv.buildPlatform.isLinux then
+                    openssl.override {
+                      static = true;
+                      inherit (pkgsBuildBuild) removeReferencesTo;
+                    }
+                  else
+                    openssl
+                )
               ];
 
               # keep vendoring libgit2, libssh2 and libz so cross builds don't depend on the nixpkgs ones
