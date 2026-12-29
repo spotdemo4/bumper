@@ -180,10 +180,11 @@ impl Build {
     }
 }
 
-/// A dependency on another project of the same Gradle build.
+/// A dependency on the directory of another project of the repository, in a Gradle or .NET build.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectDependency {
-    /// How the build file names the project, such as `project(":core")` or `projects.core`.
+    /// How the build file names the project, such as `project(":core")` or `projects.core`, or
+    /// the name of a .NET project.
     pub notation: String,
     /// The directory of the project.
     pub directory: PathBuf,
@@ -1291,7 +1292,7 @@ fn accessor_name(name: &str) -> String {
 }
 
 /// `path` without `.` and with each `..` removing the directory before it.
-fn normalize(path: &Path) -> PathBuf {
+pub(crate) fn normalize(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {

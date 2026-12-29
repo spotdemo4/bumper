@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use regex::Regex;
 use serde_json::Value;
 
+use crate::dotnet;
 use crate::erlang::{app_src_version_range, is_app_src_name};
 use crate::gradle::{self, VersionKind, catalog_module, module_coordinates};
 use crate::nim::{is_nimble_name, nimble_version_range};
@@ -434,6 +435,9 @@ fn evaluate_typed_change(
         }
         _ if is_nimble_name(name) => {
             bump_version_range(file, nimble_version_range, new_version, write)
+        }
+        _ if dotnet::is_version_file_name(name) => {
+            bump_version_ranges(file, dotnet::version_ranges, new_version, write)
         }
         // case-sensitive, as documented
         _ if name.starts_with("openapi") && file.extension() == Some(OsStr::new("yaml")) => {
@@ -2121,17 +2125,32 @@ fn bump_version_range(
     new_version: &str,
     write: bool,
 ) -> AppResult<bool> {
+    bump_version_ranges(
+        file,
+        |source| find_version(source).into_iter().collect(),
+        new_version,
+        write,
+    )
+}
+
+/// Replaces the versions at the ranges `find_versions` returns in ascending order for the
+/// source of `file`.
+fn bump_version_ranges(
+    file: &Path,
+    find_versions: impl Fn(&str) -> Vec<Range<usize>>,
+    new_version: &str,
+    write: bool,
+) -> AppResult<bool> {
     let source = fs::read_to_string(file)
         .map_err(|e| format!("failed to read '{}': {e}", file.display()))?;
-    let Some(range) = find_version(&source) else {
-        return Ok(false);
-    };
-    if source.get(range.clone()) == Some(new_version) {
+    let mut replaced = source.clone();
+    for range in find_versions(&source).into_iter().rev() {
+        replaced.replace_range(range, new_version);
+    }
+    if replaced == source {
         return Ok(false);
     }
 
-    let mut replaced = source;
-    replaced.replace_range(range, new_version);
     if write {
         fs::write(file, replaced)
             .map_err(|e| format!("failed to write '{}': {e}", file.display()))?;

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value as JsonValue;
 use toml_edit::{DocumentMut, Table};
 
+use crate::dotnet::{self, DIRECTORY_BUILD_PROPS};
 use crate::erlang::{app_src_version_range, is_app_src_name, is_app_src_path};
 use crate::go::read_module_path;
 use crate::nim::{is_nimble_name, nimble_version_range};
@@ -46,9 +47,10 @@ pub fn is_versioned_package(directory: impl AsRef<Path>) -> bool {
 /// Returns the valid package markers of `directory`, in the order their
 /// versions take precedence.
 ///
-/// Nimble packages are marked by `<package>.nimble`. Erlang/OTP applications
-/// are marked by `src/<app>.app.src`, so their marker lives below the package
-/// directory.
+/// Nimble packages are marked by `<package>.nimble`, and .NET packages by a
+/// project such as `<project>.csproj`, whose version overrides the one of a
+/// `Directory.Build.props`. Erlang/OTP applications are marked by
+/// `src/<app>.app.src`, so their marker lives below the package directory.
 pub fn package_markers(directory: impl AsRef<Path>) -> Vec<PathBuf> {
     let directory = directory.as_ref();
     let mut markers = MARKER_NAMES
@@ -56,6 +58,8 @@ pub fn package_markers(directory: impl AsRef<Path>) -> Vec<PathBuf> {
         .map(|name| directory.join(name))
         .collect::<Vec<_>>();
     markers.extend(files_named(directory, is_nimble_name));
+    markers.extend(files_named(directory, dotnet::is_project_name));
+    markers.push(directory.join(DIRECTORY_BUILD_PROPS));
     markers.extend(files_named(&directory.join("src"), is_app_src_name));
     markers.retain(|path| is_package_marker(path));
     markers
@@ -106,6 +110,9 @@ pub fn package_version(directory: impl AsRef<Path>) -> Option<String> {
             Some("CMakeLists.txt") => cmake_version(&path),
             Some("build.gradle" | "build.gradle.kts") => gradle_version(&path),
             Some(name) if is_nimble_name(name) => version_at(&path, nimble_version_range),
+            Some(name) if dotnet::is_version_file_name(name) => {
+                read(&path).and_then(|source| dotnet::release_version(&source))
+            }
             Some(name) if is_app_src_name(name) => version_at(&path, app_src_version_range),
             // go.mod and Package.swift have no version, and `is_package_marker` accepts no
             // other names
@@ -139,6 +146,9 @@ pub fn is_package_marker(path: impl AsRef<Path>) -> bool {
         Some("Package.swift") => is_swift_package(path),
         Some(name) if is_nimble_name(name) => {
             nonempty(version_at(path, nimble_version_range).as_deref())
+        }
+        Some(name) if dotnet::is_version_file_name(name) => {
+            version_at(path, dotnet::version_range).is_some()
         }
         Some(_) if is_app_src_path(path) => {
             nonempty(version_at(path, app_src_version_range).as_deref())
@@ -716,6 +726,38 @@ mod tests {
         assert_eq!(package_markers(&package), std::slice::from_ref(&marker));
         assert_eq!(marker_package_directory(&marker), Some(package.as_path()));
         for directory in [computed_version, unnamed] {
+            assert!(!is_versioned_package(directory));
+        }
+    }
+
+    #[test]
+    fn recognizes_dotnet_packages_by_their_project_or_shared_properties() {
+        let project = |version: &str| {
+            format!("<Project><PropertyGroup>{version}</PropertyGroup></Project>\n")
+        };
+        let temp = TempDir::new();
+        let app = temp.mkdir("app");
+        let shared = temp.write(
+            "app/Directory.Build.props",
+            &project("<Version>9.0.0</Version>"),
+        );
+        let marker = temp.write("app/App.csproj", &project("<Version>1.2.3</Version>"));
+        let suite = temp.mkdir("suite");
+        temp.write(
+            "suite/Directory.Build.props",
+            &project("<VersionPrefix>1.2.3</VersionPrefix>"),
+        );
+        temp.write("suite/core/Core.csproj", &project(""));
+        let packages = temp.mkdir("packages");
+        temp.write(
+            "packages/Directory.Packages.props",
+            "<Project><ItemGroup><PackageVersion Include=\"A\" Version=\"1.2.3\" /></ItemGroup></Project>\n",
+        );
+
+        assert_eq!(package_version(&app).as_deref(), Some("1.2.3"));
+        assert_eq!(package_markers(&app), [marker, shared]);
+        assert_eq!(package_version(&suite).as_deref(), Some("1.2.3"));
+        for directory in [suite.join("core"), packages] {
             assert!(!is_versioned_package(directory));
         }
     }

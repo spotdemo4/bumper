@@ -390,6 +390,23 @@ fn nim_case_updates_only_the_version_of_the_nimble_file() {
 }
 
 #[test]
+fn dotnet_case_updates_only_the_versions_of_the_project() {
+    let dir = copy_fixture("dotnet");
+    let project = dir.join("DotnetTemplate.csproj");
+    let original = fs::read_to_string(&project).expect("read project");
+
+    apply_typed_change(&project, "0.21.1", "0.21.2").expect("bump project");
+
+    // the package reference shares the version, and the assembly version is pinned
+    assert_eq!(
+        fs::read_to_string(project).expect("read project"),
+        original
+            .replace("<Version>0.21.1<", "<Version>0.21.2<")
+            .replace("<FileVersion>0.21.1.0<", "<FileVersion>0.21.2.0<")
+    );
+}
+
+#[test]
 fn swift_case_leaves_versionless_manifest_alone() {
     let dir = copy_fixture("swift");
     let manifest = dir.join("Package.swift");

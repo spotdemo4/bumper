@@ -1,4 +1,5 @@
 pub mod bump;
+pub mod dotnet;
 pub mod erlang;
 pub mod go;
 pub mod gradle;

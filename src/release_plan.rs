@@ -7,6 +7,7 @@ use bumper::bump::{
     ChangedDependency, DependencyBumps, DependencyUpdate, Ecosystem, PackageName, VersionBump,
     package_name_for_file, preview_dependency_update, rejected_requirements,
 };
+use bumper::dotnet::{is_project_name, project_references};
 use bumper::go::{
     ModuleUpdate, PathMajor, is_buf_template, is_proto, local_replacements, read_module_path,
     required_module_path, rewrite_file, split_path_major, workspace_uses,
@@ -440,7 +441,7 @@ fn propagate_dependencies(
         dependency_files: BTreeMap::new(),
         go_files: BTreeMap::new(),
     };
-    let gradle_edges = gradle_project_dependencies(input, gradle)?;
+    let project_edges = project_dependencies(input, gradle)?;
 
     loop {
         if active_package_count(states) == 0 {
@@ -513,7 +514,7 @@ fn propagate_dependencies(
 
         // a project dependency builds against the project's directory, so its owner releases
         // whenever the project's package does, though no file records a version
-        for edge in &gradle_edges {
+        for edge in &project_edges {
             if states
                 .get(&edge.producer)
                 .and_then(PackageState::impact)
@@ -545,13 +546,14 @@ fn propagate_dependencies(
     Ok(propagation)
 }
 
-/// A Gradle project dependency of one package on the project of another.
-struct GradleEdge {
+/// A Gradle or .NET project dependency of one package on the project of another.
+struct ProjectEdge {
     /// The package whose build file declares the dependency.
     consumer: PathBuf,
     /// The nearest package containing the project's directory.
     producer: PathBuf,
-    /// How the build file names the project, such as `project(":core")`.
+    /// How the build file names the project, such as `project(":core")`, or the name of a .NET
+    /// project.
     notation: String,
     /// The repository-relative build file.
     manifest: PathBuf,
@@ -602,21 +604,18 @@ fn add_gradle_names(
     }
 }
 
-/// The Gradle dependencies between packages in the tracked build files on the directories of
-/// other projects: project dependencies, and dependencies on the projects of included builds.
-/// Dependencies on the projects of the build file's own package and dependencies in test
-/// configurations are left out.
-fn gradle_project_dependencies(
-    input: &PlanInput<'_>,
-    gradle: &Gradle,
-) -> AppResult<Vec<GradleEdge>> {
+/// The dependencies between packages in the tracked Gradle build files and .NET projects on the
+/// directories of other projects: project dependencies, and Gradle dependencies on the projects
+/// of included builds. Dependencies on the projects of the build file's own package and those
+/// of tests are left out.
+fn project_dependencies(input: &PlanInput<'_>, gradle: &Gradle) -> AppResult<Vec<ProjectEdge>> {
     let mut edges = Vec::new();
     for file in input.tracked_files {
-        let is_build = file
-            .file_name()
-            .and_then(OsStr::to_str)
-            .is_some_and(is_build_file);
-        if !is_build {
+        let Some(name) = file.file_name().and_then(OsStr::to_str) else {
+            continue;
+        };
+        let is_dotnet = is_project_name(name);
+        if !is_dotnet && !is_build_file(name) {
             continue;
         }
         let Ok(source) = fs::read_to_string(file) else {
@@ -624,7 +623,12 @@ fn gradle_project_dependencies(
         };
         let consumer = resolve_known_package_owner(input.repo_root, file, input.known_packages)?;
         let manifest = repository_relative(input.repo_root, file)?;
-        for dependency in gradle.dependencies(file, &source) {
+        let dependencies = if is_dotnet {
+            project_references(file, &source)
+        } else {
+            gradle.dependencies(file, &source)
+        };
+        for dependency in dependencies {
             // a project outside the repository belongs to no package
             let Ok(producer) = resolve_known_package_owner(
                 input.repo_root,
@@ -636,7 +640,7 @@ fn gradle_project_dependencies(
             if producer.path == consumer.path {
                 continue;
             }
-            edges.push(GradleEdge {
+            edges.push(ProjectEdge {
                 consumer: consumer.path.clone(),
                 producer: producer.path.clone(),
                 notation: dependency.notation,

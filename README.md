@@ -12,7 +12,7 @@
 - releases [groups](#version-groups) of packages together at one version, while other packages keep their own versions
 - reads repository settings from a [`bumper.toml`](#configuration-file) at the repository root
 - applies the version bump to every discovered package and to additional files given as arguments (`bumper [files...]`)
-- applies the version bump in directories given as arguments to supported project files (`README.md`, `action.yaml`, `action.yml`, `openapi*.yaml` (case-sensitive, top-level `info.version` only), `package.json`, `package-lock.json`, `.claude-plugin/plugin.json` (top-level `version` only), `build.gradle`, `build.gradle.kts`, `gradle.properties`, `Cargo.toml`, `Cargo.lock`, `pyproject.toml`, `uv.lock`, `build.zig.zon`, `gleam.toml`, `*.nimble`, `*.app.src` (`{vsn, "x.y.z"}`), `*.nix` (`version = "x.y.z";`), `CMakeLists.txt`)
+- applies the version bump in directories given as arguments to supported project files (`README.md`, `action.yaml`, `action.yml`, `openapi*.yaml` (case-sensitive, top-level `info.version` only), `package.json`, `package-lock.json`, `.claude-plugin/plugin.json` (top-level `version` only), `build.gradle`, `build.gradle.kts`, `gradle.properties`, `Cargo.toml`, `Cargo.lock`, `pyproject.toml`, `uv.lock`, `build.zig.zon`, `gleam.toml`, `*.nimble`, `*.csproj`, `*.fsproj`, `*.vbproj`, `Directory.Build.props`, `*.app.src` (`{vsn, "x.y.z"}`), `*.nix` (`version = "x.y.z";`), `CMakeLists.txt`)
 - skips configured directories, likely vendored paths (`vendor`, `node_modules`), and symlinks during directory scans
 - commits the bumped files and pushes them with the new git tag
 
@@ -70,7 +70,7 @@ Every key is optional, and unknown keys are an error. Paths are relative to the 
 
 ### Package tags
 
-Each supplied file or directory is an additional bump target belonging to its nearest containing package. A package is a directory with a valid `package.json`, `Cargo.toml`, `pyproject.toml`, `gleam.toml`, `build.zig.zon`, `CMakeLists.txt`, `build.gradle`, `build.gradle.kts`, `go.mod`, `Package.swift`, a `<name>.nimble` file with a literal `version` (see [Nim packages](#nim-packages)), or an Erlang/OTP application resource file in its `src` directory (`src/my_app.app.src` with a string `{vsn, "x.y.z"}`; rebar3's `{vsn, git}` is not a package). Go modules and Swift packages use their package tag as the version because `go.mod` and `Package.swift` have no project version to update; see [Go modules](#go-modules) for their major versions and [Swift packages](#swift-packages) for how SwiftPM reads the tags. The repository root is always the root package. Documentation, lockfiles, action files, generic Nix files, and grouping directories do not create package boundaries.
+Each supplied file or directory is an additional bump target belonging to its nearest containing package. A package is a directory with a valid `package.json`, `Cargo.toml`, `pyproject.toml`, `gleam.toml`, `build.zig.zon`, `CMakeLists.txt`, `build.gradle`, `build.gradle.kts`, `go.mod`, `Package.swift`, a `<name>.nimble` file with a literal `version` (see [Nim packages](#nim-packages)), a .NET project or `Directory.Build.props` with a literal version (see [.NET projects](#net-projects)), or an Erlang/OTP application resource file in its `src` directory (`src/my_app.app.src` with a string `{vsn, "x.y.z"}`; rebar3's `{vsn, git}` is not a package). Go modules and Swift packages use their package tag as the version because `go.mod` and `Package.swift` have no project version to update; see [Go modules](#go-modules) for their major versions and [Swift packages](#swift-packages) for how SwiftPM reads the tags. The repository root is always the root package. Documentation, lockfiles, action files, generic Nix files, and grouping directories do not create package boundaries.
 
 Bumper always checks every discovered package for a release. Supplying paths adds files or directories to the normal package-root scans; explicit files also support literal version replacement when their format has no dedicated writer. Dependency updates can release packages that reference another bumped package: dependency versions in `package.json`, `package-lock.json`, `Cargo.toml` and `Cargo.lock` follow the packages they name within the same ecosystem (an npm dependency only matches npm package names, and a Cargo dependency only matches crate names, even when a Python package shares the name), in a Gleam `manifest.toml` the locked `version` of each `source = "local"` package follows the package its `path` points at, and versions in Gradle build files, version catalogs and lockfiles follow the Maven coordinates of Gradle projects (see [Gradle builds](#gradle-builds)). Hex and git packages in the manifest are left alone, even when they share the old version. Likewise, a `Cargo.toml` dependency only follows a local crate when it has a `path`: `dep = "0.4"`, `git` and `registry` dependencies and `dep.workspace = true` come from elsewhere and are left alone, even when a local crate shares the name, and so is a path-less requirement that a `[patch.crates-io]` path override points at a local crate. In a `Cargo.lock`, only entries without a `source` are local crates, so crates.io and git entries that share a local crate's name, and the dependency strings that refer to them, keep their version and checksum.
 
@@ -182,6 +182,32 @@ A `<name>.nimble` file that assigns a literal version makes its directory a pack
 Requirements on other packages (`requires "lib >= 1.2.3"`) and `nimble.lock` stay as they are, so they never release a dependent. A lock entry pins a commit and its checksum, which don't exist until the release does.
 
 Nimble reads the versions of a package from the repository's git tags, and ignores everything before the first digit of a tag. It finds the `vX.Y.Z` tags of a root package, but reads `packages/app/v2.0.0` as version `2.0.0` of every package in the repository. If others install a Nim package from its repository, give every package the same version with [`--fixed-version`](#fixed-versions), or keep it in a repository without nested packages.
+
+### .NET projects
+
+A C#, F# or Visual Basic project (`*.csproj`, `*.fsproj`, `*.vbproj`) that sets its version makes its directory a package, and so does a `Directory.Build.props` that sets one for the projects below it. Projects without a version of their own belong to the package that contains them. The version is the literal value of `<Version>`, or else of `<VersionPrefix>` or `<PackageVersion>`. A computed one, such as `$(GitVersion)`, or one with a revision, such as `1.2.3.4`, is not a package. Until the package has a tag, a short version counts as NuGet reads it, so `2.5` is `2.5.0`, and a pre-release such as `2.0.0-rc.1` counts as `2.0.0`. A release replaces either with a full `X.Y.Z`.
+
+Bumper changes that property and the other ones of the three, `<FileVersion>` and `<InformationalVersion>` in the same file when they have the same version, where `1.2.3.0` and `1.2.3-rc.1` count as `1.2.3`. It leaves `<AssemblyVersion>` alone, since libraries keep it the same across releases to stay binary compatible. Without one, .NET derives it from the version. Versions in `AssemblyInfo.cs` and `.nuspec` files stay as they are too.
+
+`dotnet pack` turns a `<ProjectReference>` into a dependency on the version of the referenced project. When the package containing that project releases, the package that references it releases with it, with a patch:
+
+```text
+Release plan:
+. (1.0.0 -> 1.0.1, patch)
+|-- propagated from child lib
+|-- propagated from child src/App
+|-- lib (1.4.0 -> 1.5.0, minor)
+|   |-- direct minor
+|   `-- Directory.Build.props (1.4.0 -> 1.5.0)
+`-- src
+    `-- App (3.1.0 -> 3.1.1, patch)
+        |-- propagated from dependency lib (Core via src/App/App.csproj)
+        `-- App.csproj (3.1.0 -> 3.1.1)
+```
+
+References with `ReferenceOutputAssembly="false"`, which NuGet leaves out of the package, never release a dependent, and neither do those of test projects: ones that set `<IsTestProject>true</IsTestProject>`, reference `Microsoft.NET.Test.Sdk` or use `MSTest.Sdk`. Bumper reads each project file by itself, so it doesn't follow references in imported files, or paths with globs or properties other than `$(MSBuildThisFileDirectory)` and `$(MSBuildProjectDirectory)`.
+
+Versions of NuGet packages (`<PackageReference>`, `Directory.Packages.props`) stay as they are, even when they name a package in the repository, since `dotnet restore` can't find the new version until it's published. So does `packages.lock.json`, which `dotnet restore --locked-mode` accepts with the old version of a referenced project.
 
 ### Unversioned packages
 

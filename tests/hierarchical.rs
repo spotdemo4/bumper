@@ -1673,6 +1673,136 @@ fn gradle_project_dependencies_release_the_dependent_package() {
 }
 
 #[test]
+fn dotnet_project_references_release_the_dependent_package() {
+    // Visual Studio writes a byte order mark and CRLF line endings
+    let app = concat!(
+        "\u{feff}<Project Sdk=\"Microsoft.NET.Sdk\">\r\n",
+        "  <PropertyGroup>\r\n",
+        "    <Version>3.1.0</Version>\r\n",
+        "    <FileVersion>3.1.0.0</FileVersion>\r\n",
+        "  </PropertyGroup>\r\n",
+        "  <ItemGroup>\r\n",
+        "    <PackageReference Include=\"Other\" Version=\"3.1.0\" />\r\n",
+        "    <ProjectReference Include=\"..\\..\\lib\\Core\\Core.csproj\" />\r\n",
+        "  </ItemGroup>\r\n",
+        "</Project>\r\n",
+    );
+    let tests = concat!(
+        "<Project Sdk=\"Microsoft.NET.Sdk\">\n",
+        "  <PropertyGroup>\n",
+        "    <Version>2.0.0</Version>\n",
+        "    <IsTestProject>true</IsTestProject>\n",
+        "  </PropertyGroup>\n",
+        "  <ItemGroup>\n",
+        "    <ProjectReference Include=\"../../lib/Core/Core.csproj\" />\n",
+        "  </ItemGroup>\n",
+        "</Project>\n",
+    );
+    let props = "<Project>\n  <PropertyGroup>\n    <VersionPrefix>1.4.0</VersionPrefix>\n  </PropertyGroup>\n</Project>\n";
+    let (local, _remote, repo) = files_fixture(
+        "dotnet-project-references",
+        &[
+            ("lib/Directory.Build.props", props),
+            (
+                "lib/Core/Core.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk\" />\n",
+            ),
+            ("src/App/App.csproj", app),
+            ("tests/Suite/Suite.fsproj", tests),
+        ],
+    );
+    let baseline = commit_all(&repo, "chore: initialize solution");
+    tag(&repo, "v1.0.0", baseline);
+    fs::write(
+        local.path().join("lib/Core/Core.cs"),
+        "public class Core;\n",
+    )
+    .expect("write core source");
+    commit_all(&repo, "feat: add core");
+
+    let output = run_bumper(&local);
+
+    assert!(
+        output.status.success(),
+        "bumper failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for expected in [
+        "Directory.Build.props (1.4.0 -> 1.5.0)",
+        "propagated from dependency lib (Core via src/App/App.csproj)",
+        "App.csproj (3.1.0 -> 3.1.1)",
+    ] {
+        assert!(stdout.contains(expected), "{expected}:\n{stdout}");
+    }
+    repo.revparse_single("refs/tags/lib/v1.5.0")
+        .expect("find library tag");
+    repo.revparse_single("refs/tags/src/App/v3.1.1")
+        .expect("find dependent application tag");
+    let read = |path: &str| fs::read_to_string(local.path().join(path)).expect("read project");
+    assert_eq!(
+        read("lib/Directory.Build.props"),
+        props.replace("1.4.0", "1.5.0")
+    );
+    assert_eq!(
+        read("src/App/App.csproj"),
+        app.replace("Version>3.1.0", "Version>3.1.1")
+    );
+    // a test project has no users that need the new version
+    assert!(
+        repo.revparse_single("refs/tags/tests/Suite/v2.0.1")
+            .is_err()
+    );
+    assert_eq!(read("tests/Suite/Suite.fsproj"), tests);
+    assert!(repo.statuses(None).expect("read status").is_empty());
+}
+
+#[test]
+fn untagged_dotnet_packages_never_move_below_their_version() {
+    let project = |version: &str| {
+        format!(
+            "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <Version>{version}</Version>\n  </PropertyGroup>\n</Project>\n"
+        )
+    };
+    let (local, _remote, repo) = files_fixture(
+        "dotnet-short-versions",
+        &[
+            ("src/Short/Short.csproj", &project("2.5")),
+            ("src/Next/Next.csproj", &project("2.0.0-rc.1")),
+        ],
+    );
+    let baseline = commit_all(&repo, "chore: initialize solution");
+    tag(&repo, "v1.0.0", baseline);
+    for name in ["Short", "Next"] {
+        fs::write(
+            local.path().join(format!("src/{name}/{name}.cs")),
+            "public class Program;\n",
+        )
+        .expect("write source");
+    }
+    commit_all(&repo, "fix: add programs");
+
+    let output = run_bumper(&local);
+
+    assert!(
+        output.status.success(),
+        "bumper failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for (name, version) in [("Short", "2.5.1"), ("Next", "2.0.1")] {
+        repo.revparse_single(&format!("refs/tags/src/{name}/v{version}"))
+            .expect("find package tag");
+        assert_eq!(
+            fs::read_to_string(local.path().join(format!("src/{name}/{name}.csproj")))
+                .expect("read project"),
+            project(version)
+        );
+    }
+}
+
+#[test]
 fn gradle_coordinates_follow_included_builds_requirements_and_lockfiles() {
     let pinned = "version = \"4.0.0\"\n\ndependencies {\n    implementation(\"com.example:core:1.4.0!!\")\n}\n";
     let consumer = concat!(
